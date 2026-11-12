@@ -1,133 +1,125 @@
-# PolyForm Noncommercial License 1.0.0
+Copyright (c) 2026 Yutaro Nakayama. All rights reserved.
 
-Required Notice: Copyright (c) 2026 Yutaro Nakayama
+# HearCat 利用許諾書
 
-<https://polyformproject.org/licenses/noncommercial/1.0.0>
+この文書は、Mac 用の会議文字起こし・録音アプリ「HearCat」(以下「本ソフトウェア」) の利用条件を定めます。日本語の本文を正文とし、英語は後ろに参考訳として付けます。
 
-## Acceptance
+## 第1条 用語
 
-In order to get any license under these terms, you must agree
-to them as both strict obligations and conditions to all
-your licenses.
+1. 「作者」とは、著作権者である Yutaro Nakayama を指します。
+2. 「利用者」とは、本ソフトウェアを使う個人または法人を指します。
+3. 「配布物」とは、作者が配布する本ソフトウェアを指します。ビルド済みのアプリと、作者のインストール用スクリプトが取得するソースコードを含みます。
 
-## Copyright License
+## 第2条 利用の許諾
 
-The licensor grants you a copyright license for the
-software to do everything you might do with the software
-that would otherwise infringe the licensor's copyright
-in it for any permitted purpose.  However, you may
-only distribute the software according to [Distribution
-License](#distribution-license) and make changes or new works
-based on the software according to [Changes and New Works
-License](#changes-and-new-works-license).
+1. 作者は利用者に対し、配布物を自分のコンピューターにインストールして使うことを、無償で許諾します。個人か法人かを問わず、業務目的での利用も含みます。
+2. 作者が将来、有料プランや利用量の制限を設けた場合、利用者はその条件に従います。
+3. 自分のコンピューターで使うために、公開されているソースコードを取得してビルドすることは、前項の利用に含まれ、許諾します。
+4. この文書に書かれていない権利は、すべて作者が持ちます。
 
-## Distribution License
+## 第3条 禁止事項
 
-The licensor grants you an additional copyright license
-to distribute copies of the software.  Your license
-to distribute covers distributing the software with
-changes and new works permitted by [Changes and New Works
-License](#changes-and-new-works-license).
+利用者は、作者の書面による許可なく、次のことをしてはいけません。
 
-## Notices
+1. 本ソフトウェアを再配布、販売、貸与、またはサブライセンスすること。
+2. 本ソフトウェアを改変し、その改変物を配布すること。
+3. ソースコードの全部または一部を、別の製品やサービスに流用すること。
+4. ライセンス認証や利用量の制限を回避すること。
 
-You must ensure that anyone who gets a copy of any part of
-the software from you also gets a copy of these terms or the
-URL for them above, as well as copies of any plain-text lines
-beginning with `Required Notice:` that the licensor provided
-with the software.  For example:
+## 第4条 ソースコードの公開
 
-> Required Notice: Copyright Yoyodyne, Inc. (http://example.com)
+作者が GitHub などでソースコードを公開していても、それはオープンソースとしての許諾を意味しません。ソースコードを読めることと、第2条の範囲を超えて使えることは別のことです。
 
-## Changes and New Works License
+## 第5条 録音に関する責任
 
-The licensor grants you an additional copyright license to
-make changes and new works based on the software for any
-permitted purpose.
+録音と文字起こしの対象になる会議参加者への周知、同意の取得、および録音に関する法令の遵守は、利用者の責任です。
 
-## Patent License
+## 第6条 無保証
 
-The licensor grants you a patent license for the software that
-covers patent claims the licensor can license, or becomes able
-to license, that you would infringe by using the software.
+本ソフトウェアは「現状のまま」提供されます。作者は、商品性、特定の目的への適合性、権利を侵害しないことを含め、明示か黙示かを問わず、いかなる保証もしません。
 
-## Noncommercial Purposes
+## 第7条 責任の制限
 
-Any noncommercial purpose is a permitted purpose.
+法令で認められる範囲で、契約、不法行為その他の理由を問わず、本ソフトウェアまたはその利用に関して生じたいかなる請求、損害、その他の責任についても、作者は負いません。ただし、作者の故意または重大な過失による場合を除きます。
 
-## Personal Uses
+## 第8条 許諾の終了
 
-Personal use for research, experiment, and testing for
-the benefit of public knowledge, personal study, private
-entertainment, hobby projects, amateur pursuits, or religious
-observance, without any anticipated commercial application,
-is use for a permitted purpose.
+利用者がこの文書の条件に違反した場合、第2条の許諾は、そのときに自動的に終了します。許諾が終了したら、利用者は本ソフトウェアの利用をやめ、手元のコピーを削除します。
 
-## Noncommercial Organizations
+## 第9条 条件の変更
 
-Use by any charitable organization, educational institution,
-public research organization, public safety or health
-organization, environmental protection organization,
-or government institution is use for a permitted purpose
-regardless of the source of funding or obligations resulting
-from the funding.
+1. 作者は、将来のバージョンの本ソフトウェアについて、この文書の条件を変更できます。
+2. 以前に PolyForm Noncommercial License 1.0.0 のもとで受け取ったコピーには、引き続きその条件が適用されます。
 
-## Fair Use
+## 第10条 準拠法と管轄
 
-You may have "fair use" rights for the software under the
-law. These terms do not limit them.
+この文書は日本法に従って解釈されます。この文書に関する紛争は、東京地方裁判所を第一審の専属的合意管轄裁判所とします。
 
-## No Other Rights
+## 第11条 言語
 
-These terms do not allow you to sublicense or transfer any of
-your licenses to anyone else, or prevent the licensor from
-granting licenses to anyone else.  These terms do not imply
-any other licenses.
+この文書は日本語を正文とします。英語訳は参考のためのもので、両者に食い違いがあるときは日本語が優先します。
 
-## Patent Defense
+---
 
-If you make any written claim that the software infringes or
-contributes to infringement of any patent, your patent license
-for the software granted under these terms ends immediately. If
-your company makes such a claim, your patent license ends
-immediately for work on behalf of your company.
+# HearCat License Agreement (English translation, for reference only)
 
-## Violations
+The Japanese text above is the authoritative version. This English translation is provided for reference only. If the two differ, the Japanese text prevails.
 
-The first time you are notified in writing that you have
-violated any of these terms, or done anything with the software
-not covered by your licenses, your licenses can nonetheless
-continue if you come into full compliance with these terms,
-and take practical steps to correct past violations, within
-32 days of receiving notice.  Otherwise, all your licenses
-end immediately.
+Copyright (c) 2026 Yutaro Nakayama. All rights reserved.
 
-## No Liability
+This document sets out the terms of use for "HearCat", a Mac application for meeting transcription and recording (the "Software").
 
-***As far as the law allows, the software comes as is, without
-any warranty or condition, and the licensor will not be liable
-to you for any damages arising out of these terms or the use
-or nature of the software, under any kind of legal claim.***
+## Article 1. Definitions
 
-## Definitions
+1. "Author" means Yutaro Nakayama, the copyright holder.
+2. "User" means any individual or legal entity that uses the Software.
+3. "Distribution" means the Software as distributed by the Author, including prebuilt applications and the source code fetched by the Author's installation scripts.
 
-The **licensor** is the individual or entity offering these
-terms, and the **software** is the software the licensor makes
-available under these terms.
+## Article 2. Grant of Use
 
-**You** refers to the individual or entity agreeing to these
-terms.
+1. The Author grants the User, free of charge, permission to install and use the Distribution on the User's own computer. This applies to individuals and legal entities alike, and includes use for business purposes.
+2. If the Author introduces paid plans or usage limits in the future, the User shall comply with the terms of those plans and limits.
+3. Obtaining the publicly available source code and building it for use on the User's own computer is included in the use described in the preceding paragraph and is permitted.
+4. All rights not expressly granted in this document are reserved by the Author.
 
-**Your company** is any legal entity, sole proprietorship,
-or other kind of organization that you work for, plus all
-organizations that have control over, are under the control of,
-or are under common control with that organization.  **Control**
-means ownership of substantially all the assets of an entity,
-or the power to direct its management and policies by vote,
-contract, or otherwise.  Control can be direct or indirect.
+## Article 3. Prohibited Acts
 
-**Your licenses** are all the licenses granted to you for the
-software under these terms.
+Without the Author's prior written permission, the User shall not:
 
-**Use** means anything you do with the software requiring one
-of your licenses.
+1. Redistribute, sell, rent, lend, or sublicense the Software.
+2. Modify the Software and distribute the modified work.
+3. Use all or part of the source code in another product or service.
+4. Circumvent license activation or any usage limit.
+
+## Article 4. Publication of Source Code
+
+The fact that the Author publishes the source code on GitHub or elsewhere does not mean that the Software is licensed as open source. Being able to read the source code is separate from being allowed to use it beyond the scope of Article 2.
+
+## Article 5. Responsibility for Recording
+
+Notifying meeting participants who are recorded or transcribed, obtaining their consent, and complying with laws and regulations on recording are the responsibility of the User.
+
+## Article 6. No Warranty
+
+The Software is provided "as is". The Author makes no warranty of any kind, express or implied, including warranties of merchantability, fitness for a particular purpose, and non-infringement.
+
+## Article 7. Limitation of Liability
+
+To the extent permitted by law, the Author is not liable for any claim, damages, or other liability, whether in contract, tort, or otherwise, arising from or in connection with the Software or its use, except in cases of the Author's willful misconduct or gross negligence.
+
+## Article 8. Termination
+
+If the User breaches any term of this document, the permission in Article 2 terminates automatically at that time. Upon termination, the User shall stop using the Software and delete all copies in the User's possession.
+
+## Article 9. Changes to the Terms
+
+1. The Author may change the terms of this document for future versions of the Software.
+2. Copies received earlier under the PolyForm Noncommercial License 1.0.0 remain subject to those terms.
+
+## Article 10. Governing Law and Jurisdiction
+
+This document is governed by the laws of Japan. The Tokyo District Court has exclusive jurisdiction in the first instance over any dispute relating to this document.
+
+## Article 11. Language
+
+The Japanese text is authoritative. The English translation is for reference only, and the Japanese text prevails in case of any discrepancy.
