@@ -15,7 +15,7 @@ private let decisionInspectionLogger = Logger(
 struct SessionDetailView: View {
     let model: AppModel
     let session: SessionInfo
-    let onDelete: () -> Void
+    let onDelete: (AppModel.DeletionScope) -> Void
     /// 資料フォルダ紐付けで未分類のセッションを新規グループへ移した後、移動後の ID を
     /// 親(MainWindow)へ伝える。session は let で不変なため、このビュー自身は移動後の
     /// パスへ追従できない。親が選択をこの ID へ張り替え、.id(session.id) で
@@ -33,7 +33,7 @@ struct SessionDetailView: View {
     @State private var summaryError: String?
     @State private var confirmingDelete = false
     /// 削除確認に「録音・録画だけ削除」を出すための、録音・録画の合計サイズ。
-    @State private var deletableRecordingsBytes: Int64 = 0
+    @State private var deletableRecordingsBytes: Int64?
     /// エージェント要約の実行タスク。「キャンセル」ボタンから止められるように保持する。
     /// オンデバイス要約はここに入れない(既存挙動のまま、キャンセル UI を出さない)。
     @State private var agentSummarizeTask: Task<Void, Never>?
@@ -313,33 +313,27 @@ struct SessionDetailView: View {
                 Label("削除", systemImage: "trash")
             }
             // 書き出し中は元のファイルを読んでいる最中なので消せない。
-            .disabled(model.driveExports.isRunning(session))
+            .disabled(session.id == model.status.sessionID || model.driveExports.isRunning(session))
             .confirmationDialog(
                 SessionDeletionCopy.title(count: 1), isPresented: $confirmingDelete,
                 titleVisibility: .visible
             ) {
                 Button(SessionDeletionCopy.confirmButton(count: 1), role: .destructive) {
-                    player?.teardown()
-                    model.delete(session)
-                    onDelete()
+                    delete(.entireSession)
                 }
                 // 一括削除側(BulkDeleteConfirmation)と同じく、Enter で確定できるよう明示する。
                 .keyboardShortcut(.defaultAction)
-                if deletableRecordingsBytes > 0 {
+                if let deletableRecordingsBytes {
                     Button(
                         SessionDeletionCopy.recordingsOnlyButton(bytes: deletableRecordingsBytes),
                         role: .destructive
                     ) {
-                        // 再生中のファイルを消すため先に畳み、nil にしておくことで
-                        // sessionsVersion の変化に伴う load で録音なしの状態に作り直させる。
-                        player?.teardown()
-                        player = nil
-                        model.deleteRecordings(of: [session])
+                        delete(.recordingsOnly)
                     }
                 }
             } message: {
                 Text(
-                    deletableRecordingsBytes > 0
+                    deletableRecordingsBytes != nil
                         ? SessionDeletionCopy.messageWithRecordingsOption
                         : SessionDeletionCopy.message)
             }
@@ -965,6 +959,15 @@ struct SessionDetailView: View {
         decisionRows = []
         editingDecision = nil
         closeSearch()
+    }
+
+    private func delete(_ scope: AppModel.DeletionScope) {
+        player?.teardown()
+        player = nil
+        let version = model.sessionsVersion
+        onDelete(scope)
+        // 確認中に書き出しが始まると、削除も一覧更新も行われない。
+        if model.sessionsVersion == version { load(forceNewPlayer: true) }
     }
 
     /// forceNewPlayer が false の再読込(sessionsVersion 変化時)では、再生中に

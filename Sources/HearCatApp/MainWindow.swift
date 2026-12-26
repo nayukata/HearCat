@@ -49,6 +49,7 @@ struct MainWindow: View {
     @State private var folderDeleteTarget: String?
     /// 一括削除の確認対象。空でない間だけ確認ダイアログが出る。
     @State private var deletingSessions: [SessionInfo] = []
+    @State private var deletionError: String?
 
     /// ライブ行の選択タグ。AppModel からも選択リクエストの値として参照するため internal にする。
     static let liveID = "live"
@@ -166,7 +167,7 @@ struct MainWindow: View {
                 // .task(id: session.id) で畳み直す。
                 SessionDetailView(
                     model: model, session: session,
-                    onDelete: { selection = [] },
+                    onDelete: { performDeletion([session], scope: $0) },
                     onMove: { select($0) })
             } else if selection.count > 1 {
                 ContentUnavailableView(
@@ -225,8 +226,13 @@ struct MainWindow: View {
         .modifier(BulkDeleteConfirmation(
             model: model,
             targets: $deletingSessions,
-            onConfirm: performDeletion,
-            onConfirmRecordingsOnly: performRecordingsDeletion))
+            onConfirm: { performDeletion(deletingSessions, scope: .entireSession) },
+            onConfirmRecordingsOnly: { performDeletion(deletingSessions, scope: .recordingsOnly) }))
+        .alert("削除できなかった項目があります", isPresented: presented($deletionError), presenting: deletionError) { _ in
+            Button("閉じる", role: .cancel) {}
+        } message: { error in
+            Text(error)
+        }
         .modifier(SessionImportPresentation(model: model))
         .alert(
             "セッション名を変更", isPresented: presented($renameTarget), presenting: renameTarget
@@ -744,25 +750,35 @@ struct MainWindow: View {
 
     /// Delete キーが押された時と、行の右クリック「削除」から呼ぶ、削除確認の発火。
     private func requestDeletion() {
-        let targets = model.sessions.filter { selection.contains($0.id) }
+        let targets = pastSessions.filter { selection.contains($0.id) }
         if !targets.isEmpty { deletingSessions = targets }
     }
 
-    /// 確認ダイアログの「削除」ボタンから呼ぶ、実削除と選択の追従。
-    private func performDeletion() {
-        let ids = Set(deletingSessions.map(\.id))
-        for session in deletingSessions {
-            model.delete(session)
+    private func performDeletion(_ targets: [SessionInfo], scope: AppModel.DeletionScope) {
+        let result = model.delete(targets, scope: scope)
+        let next = Self.selectionAfterDeletion(
+            selection, deleted: result.deleted, scope: scope, folders: model.folders)
+        if next.count == 1, let id = next.first, !selection.contains(id),
+            Self.groupName(fromSelectionTag: id) != nil
+        {
+            // 検索中はサイドバーにグループの行がない。
+            searchText = ""
         }
-        selection.subtract(ids)
+        selection = next
         deletingSessions = []
+        deletionError = result.error
     }
 
-    /// 確認ダイアログの「録音・録画だけ削除」から呼ぶ。セッション自体は残るので
-    /// 選択はそのまま(詳細画面は sessionsVersion の変化で読み直す)。
-    private func performRecordingsDeletion() {
-        model.deleteRecordings(of: deletingSessions)
-        deletingSessions = []
+    static func selectionAfterDeletion(
+        _ selection: Set<String>, deleted: [SessionInfo], scope: AppModel.DeletionScope,
+        folders: [String]
+    ) -> Set<String> {
+        if selection.count == 1, let session = deleted.first(where: { selection.contains($0.id) }),
+            let folder = session.folder, folders.contains(folder)
+        {
+            return [groupSelectionTag(folder)]
+        }
+        return scope == .entireSession ? selection.subtracting(deleted.map(\.id)) : selection
     }
 
     /// リネーム/移動でセッション ID が変わるため、成功したら選択を追従させる。
@@ -954,7 +970,7 @@ func sessionContextMenuItems(
         Button("削除…", role: .destructive) {
             onDelete([session])
         }
-        .disabled(driveExports.isRunning(session))
+        .disabled(session.id == AppModel.shared.status.sessionID || driveExports.isRunning(session))
     }
 }
 
@@ -965,6 +981,13 @@ func presented<T>(_ target: Binding<T?>) -> Binding<Bool> {
     Binding(
         get: { target.wrappedValue != nil },
         set: { if !$0 { target.wrappedValue = nil } })
+}
+
+extension SessionInfo {
+    // 空の音声ファイルも削除対象なので、サイズでは判定できない。
+    var hasRecordings: Bool {
+        audioURL != nil || audioOtherURL != nil || videoURL != nil
+    }
 }
 
 /// セッション削除の確認で見せる文言。サイドバーからの一括削除と詳細画面の削除の
@@ -992,12 +1015,12 @@ enum SessionDeletionCopy {
         "元に戻せません。「録音・録画だけ削除」なら、文字起こしと要約は残ります。"
 
     /// 対象の録音・録画の合計サイズ。録音中のセッションは消さないので数えない
-    /// (AppModel.deleteRecordings と揃える)。
+    /// (AppModel.delete と揃える)。
     @MainActor
-    static func recordingsBytes(of sessions: [SessionInfo], model: AppModel) -> Int64 {
-        sessions
-            .filter { $0.id != model.status.sessionID }
-            .reduce(0) { $0 + SessionStore.recordingsBytes(of: $1) }
+    static func recordingsBytes(of sessions: [SessionInfo], model: AppModel) -> Int64? {
+        let targets = sessions.filter { $0.id != model.status.sessionID && $0.hasRecordings }
+        guard !targets.isEmpty else { return nil }
+        return targets.reduce(0) { $0 + SessionStore.recordingsBytes(of: $1) }
     }
 }
 
@@ -1012,8 +1035,7 @@ private struct BulkDeleteConfirmation: ViewModifier {
     func body(content: Content) -> some View {
         // ダイアログを出している間だけディスクを見る。macOS の確認ダイアログは表示時点の
         // ボタン構成で固まるため、onChange で後から数えると選択肢が出ないことがある。
-        let recordingsBytes = targets.isEmpty
-            ? 0 : SessionDeletionCopy.recordingsBytes(of: targets, model: model)
+        let recordingsBytes = SessionDeletionCopy.recordingsBytes(of: targets, model: model)
         return content.confirmationDialog(
             SessionDeletionCopy.title(count: targets.count),
             isPresented: Binding(
@@ -1028,14 +1050,14 @@ private struct BulkDeleteConfirmation: ViewModifier {
                 // ビープ音だけになる。キーボードで確定したい要望により明示的に既定にする
                 // (Esc のキャンセルは confirmationDialog の標準挙動のまま)。
                 .keyboardShortcut(.defaultAction)
-            if recordingsBytes > 0 {
+            if let recordingsBytes {
                 Button(
                     SessionDeletionCopy.recordingsOnlyButton(bytes: recordingsBytes),
                     role: .destructive, action: onConfirmRecordingsOnly)
             }
         } message: {
             Text(
-                recordingsBytes > 0
+                recordingsBytes != nil
                     ? SessionDeletionCopy.messageWithRecordingsOption
                     : SessionDeletionCopy.message)
         }

@@ -3148,31 +3148,53 @@ final class AppModel {
     /// Drive へ書き出し中のセッションは、元のファイルを読んでいる最中なので動かさない。
     private static let driveBusyMessage = "Google Drive に書き出している間は変更できません。書き出しが終わってからやり直してください"
 
-    func delete(_ session: SessionInfo) {
-        if driveExports.isRunning(session) {
-            lastError = Self.driveBusyMessage
-            return
-        }
-        do {
-            try SessionStore.delete(session)
-            markDeleted(session)
-        } catch {
-            lastError = error.localizedDescription
-        }
-        refreshSessions()
+    enum DeletionScope {
+        case entireSession, recordingsOnly
     }
 
-    /// 録音・画面録画だけを消し、文字起こしと要約は残す(古いセッションのディスクを空ける用途)。
-    /// 録音中のセッションは書き込み先を失うため対象から外す。
-    func deleteRecordings(of sessions: [SessionInfo]) {
-        for session in sessions where session.id != status.sessionID {
-            if driveBusySessionIDs.contains(session.id) {
-                lastError = Self.driveBusyMessage
+    func delete(
+        _ targets: [SessionInfo], scope: DeletionScope
+    ) -> (deleted: [SessionInfo], error: String?) {
+        var failure: String?
+        var deleted: [SessionInfo] = []
+        var attempted = false
+        for session in targets {
+            guard session.id != status.sessionID else {
+                failure = "進行中のセッションは変更できません"
                 continue
             }
-            SessionStore.deleteRecordings(of: session)
+            switch scope {
+            case .entireSession:
+                guard !driveExports.isRunning(session) else {
+                    failure = Self.driveBusyMessage
+                    continue
+                }
+                attempted = true
+                do {
+                    try SessionStore.delete(session)
+                    markDeleted(session)
+                } catch {
+                    failure = error.localizedDescription
+                    continue
+                }
+            case .recordingsOnly:
+                guard !driveBusySessionIDs.contains(session.id) else {
+                    failure = Self.driveBusyMessage
+                    continue
+                }
+                guard session.hasRecordings else { continue }
+                attempted = true
+                SessionStore.deleteRecordings(of: session)
+                guard !session.hasRecordings else {
+                    failure = "削除できなかった録音または録画があります"
+                    continue
+                }
+            }
+            deleted.append(session)
         }
-        refreshSessions()
+        if attempted { refreshSessions() }
+        if let failure { lastError = failure }
+        return (deleted, failure)
     }
 
     /// 名前変更・移動でディレクトリのパスが変わったセッションの、質問の会話を新しいパスへ引き継ぐ。
