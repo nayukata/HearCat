@@ -2,7 +2,7 @@
 
 会議の声が、いま文字になる。
 
-Mac のマイク（自分）とシステム音声（通話相手など）を、macOS 26 の `SpeechAnalyzer` でリアルタイムに日本語文字起こし・録音するメニューバー常駐アプリ。音声もテキストも Mac の外に送らない。文字起こしファイルを AI（Claude Code などの agent skill 対応アシスタント）に読ませて、会議中の質疑応答に使える。
+Mac のマイクと通話相手の音声を録音し、macOS 26 の `SpeechAnalyzer` で日本語の会話をリアルタイムに文字起こしするメニューバーアプリです。文字起こしは Mac 上で処理します。AI チャットで質問すると、HearCat は会議の文字起こしや要約を選択した AI に送ります。Google Drive に書き出すときは、選んだファイルをアップロードします。
 
 構成は2つ:
 
@@ -63,7 +63,7 @@ curl -fsSL https://raw.githubusercontent.com/nayukata/HearCat/main/bootstrap.sh 
 3. `Info.plist` の 2 つの番号を上げる
 4. `swift test` と `make app` を通す
 5. 変更履歴とバージョンは同じコミットに入れる（更新を促しておいて中身が分からない状態にしない）
-6. main へ push する。push した時点で、全利用者の設定画面に新しいバージョンと変更履歴が出る
+6. main へ push する。利用者は、公開後に設定の「アップデート」でバージョンと変更履歴を確認できる
 7. 手元へ入れるのは `./install.sh`。実行前に `hearcat status` でセッション中でないことを確かめる（記録中に入れ替えると録音が途切れる）
 8. `open ~/Applications/HearCat.app` で起動する。`install.sh` は配置までで起動はしないので、忘れるとメニューバーからアイコンが消えたままになる
 
@@ -115,7 +115,7 @@ hearcat write-cleaned [<session>]  # 標準入力の清書を cleaned.md に書�
 
 - セッションごとに `~/Library/Application Support/HearCat/sessions/<日時 [名前]>/` へ `<同名>.md`（文字起こし）・`<同名>.m4a`（モノラル: 自分と相手を自然にミックス）・`summary.md`（要約）がまとまる。フォルダに入れているセッションは `.../sessions/<フォルダ名>/<日時 [名前]>/` になる。
 - 確定した発話が `[時刻] 話者: 本文` の形式で文字起こしファイルへ追記される。話者は `自分`（マイク）と `相手`（システム音声）
-- 喋っている途中の暫定テキストは、パネルの「履歴」→「ライブ」でリアルタイムに見える（ファイルには確定分のみ）
+- 録音中はメニューバーの猫アイコンから「文字起こしを見る」を押すと、話している途中の内容も読めます。ファイルには確定した発言だけを保存します。
 - 実験的機能として、疑問文には「？」が付く。語尾の形（「〜ですか」等）と発話末尾のピッチ上昇（「大丈夫？」型）から推定する。
 - カレンダーに登録した予定があれば、セッション名はその予定名で自動命名される。設定でオフにでき、macOS のカレンダーに追加した Google アカウントの予定も対象。
 - 履歴サイドバーの検索欄で、セッション名・文字起こし・要約の本文を横断検索できる。
@@ -149,7 +149,11 @@ hearcat write-cleaned [<session>]  # 標準入力の清書を cleaned.md に書�
 3. 「認証情報」で OAuth クライアント ID を、アプリケーションの種類「iOS」、バンドル ID `dev.nayukata.hearcat` で作る
 4. 作ったクライアント ID を `GoogleOAuthConfig.clientID` に、それを逆順にした `com.googleusercontent.apps.<ID の数字部分>` を `GoogleOAuthConfig.redirectScheme` と `Info.plist` の URL スキームに入れる
 
-## AI で質疑応答する
+## AI チャット
+
+HearCat が Claude Code または Codex のコマンドを見つけると、「AI チャット」タブが表示されます。文字起こし中や、文字起こしを保存したセッションでは、回答の時刻を押して該当する発言に移れます。グループで質問すると、AI は複数の会議の要約や文字起こし、決定事項も参照します。グループに資料フォルダを紐付けている場合は、その中のファイルも参照できます。
+
+### 外部の AI アシスタントから HearCat を操作する
 
 設定画面の「AI エージェント連携」→「導入する」で、2 種類の skill の実体が共通の置き場（`~/.agents/skills/hearcat/` と `~/.agents/skills/hearcat-clean/`）に置かれ、使用中の各エージェント（`~/.claude` や `~/.codex` など）の skills フォルダには実体へのシンボリックリンクが張られる。CLI は `~/.local/bin/hearcat` へ配置される。Claude Code / Codex / Copilot / Gemini / Cursor など agent skill 対応の AI アシスタントが、`hearcat` CLI でセッションを制御し、`hearcat read` で得た文字起こしを読んで質疑応答できるようになる。
 
@@ -178,4 +182,4 @@ make icon   # アプリアイコンを生成し直す(デザイン変更時の�
 
 ## ライセンス
 
-[PolyForm Noncommercial License 1.0.0](./LICENSE) を採用しています。個人利用・研究・非営利団体での利用は自由、商用利用と商用再配布は禁止です。
+HearCat 0.19.0 は個人でも法人でも、業務に無料で使えます。再配布や販売には作者の書面による許可が必要です。以前に PolyForm Noncommercial License 1.0.0 のもとで受け取ったコピーには、引き続きその条件が適用されます。詳しくは[利用条件](./LICENSE)をご覧ください。
