@@ -22,6 +22,8 @@ struct SessionDetailView: View {
     /// ビューごと作り直すことで、以後の表示や要約生成が新しいパスを向くようにする。
     let onMove: (String) -> Void
 
+    /// 画面のタブ。同じ種類の画面(セッションからセッション)へ移っても保つ。保存はしない。
+    @State private var detailTab: DetailScreenTab = .main
     @State private var transcript: String?
     @State private var transcriptLines: [TranscriptLine] = []
     @State private var summary: String?
@@ -151,10 +153,23 @@ struct SessionDetailView: View {
         return "自動要約に失敗しました: \(failure.message)"
     }
 
+    private var clay: Bool { model.settings.isClay }
+
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
+            if !clay { Divider() }
+            if hasCodeImpactAgent {
+                DetailTabBar(
+                    options: [
+                        (value: .main, title: "要約と文字起こし"),
+                        (value: .chat, title: "AI チャット"),
+                        (value: .decisions, title: "決まったこと"),
+                    ],
+                    selection: $detailTab, clay: model.settings.isClay)
+                if !clay { Divider() }
+            }
+            // 再生バーは AI チャットを開いている間も出す。チャットの時刻を読みながら止められるように。
             if let player, player.hasAudio {
                 PlayerView(player: player)
                     // 再生位置の監視はレイアウトに出ない小さなビューへ閉じ込める。
@@ -165,12 +180,26 @@ struct SessionDetailView: View {
                             player: player, lines: transcriptLines,
                             currentLineID: $currentLineID)
                     }
-                Divider()
+                if !clay { Divider() }
             }
-            // 検索は本文 (文字起こし) に対する操作なので、再生バーより本文側に置く。
-            searchBar
-            content
+            // 文字起こしは AI チャットを開いている間も組み立てたままにする。チャットの時刻から
+            // 飛ぶときに、行が存在する状態でスクロールとハイライトを始められるため。
+            ZStack {
+                VStack(spacing: 0) {
+                    // 検索は本文 (文字起こし) に対する操作なので、再生バーより本文側に置く。
+                    searchBar
+                    content
+                }
+                .detailTabVisibility(detailTab == .main)
+                CodeImpactChatTab(
+                    model: model, target: .session(session.directory.path), active: detailTab == .chat)
+                if detailTab == .decisions {
+                    PanelDecisionsTab(model: model, session: session).id(session.id)
+                }
+            }
         }
+        .clayForeground(HCClay.text)
+        .modifier(ClayContainer())
         .task(id: session.id) {
             resetForNewSession()
             load(forceNewPlayer: true)
@@ -192,6 +221,7 @@ struct SessionDetailView: View {
         // 書かれていないことがある。refreshSessions のたびに読み直して追従する。
         .onChange(of: model.sessionsVersion) {
             load(forceNewPlayer: false)
+            revealIfRequested()
             refreshDriveUpToDate()
         }
         .onChange(of: model.settings.driveContent) { refreshDriveUpToDate() }
@@ -212,6 +242,7 @@ struct SessionDetailView: View {
         }
         .onAppear { installSearchKeyMonitor() }
         .onDisappear {
+            revealCoordinator.cancel()
             player?.teardown()
             removeLineSelectionMonitor()
             removeSearchKeyMonitor()
@@ -237,10 +268,11 @@ struct SessionDetailView: View {
                         Text(session.name)
                     }
                 }
-                .font(HCFont.headline)
+                .font(clay ? HCFont.style(.title1, weight: .bold) : HCFont.headline)
                 Text(session.startDate.formatted(date: .complete, time: .shortened))
                     .font(HCFont.caption)
                     .foregroundStyle(.secondary)
+                    .clayForeground(HCClay.subText)
                 SessionGroupMenu(
                     model: model, session: session,
                     anchorWindow: { model.mainWindow },
@@ -249,7 +281,6 @@ struct SessionDetailView: View {
             }
             Spacer()
             summarizeButton
-            codeImpactButton
             if isSummarizing, let agentSummarizeTask {
                 Button("キャンセル") {
                     agentSummarizeTask.cancel()
@@ -313,13 +344,13 @@ struct SessionDetailView: View {
                         : SessionDeletionCopy.message)
             }
         }
-        .padding()
+        .modifier(ClayHeaderPadding())
         // ヘッダー内のボタンは既定の透明背景 + tint 色のテキストだと、mistDark 上で
         // cinnamon が沈んで読みにくい。.bordered にして「pill 型の tint 背景 + 濃いテキスト」
         // の macOS 標準スタイルに寄せることで、クリック可能領域も明示する。
         // 削除ボタンは role: .destructive を付けているので、.bordered と組み合わせても
         // 破壊的操作特有の赤味が出て他ボタンと差別化される。
-        .buttonStyle(.hcSecondary)
+        .skinButtonStyle(.secondary, clay: .secondary)
         .controlSize(.regular)
     }
 
@@ -368,9 +399,8 @@ struct SessionDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .controlSize(.small)
-                .padding(.horizontal)
-                .padding(.vertical, 8)
-                Divider()
+                .skinSearchBarChrome()
+                if !clay { Divider() }
             }
         }
     }
@@ -506,6 +536,8 @@ struct SessionDetailView: View {
         guard let ownWindow = model.mainWindow, eventWindowID == ObjectIdentifier(ownWindow) else {
             return false
         }
+        // AI チャットのタブを出している間、隠れている文字起こしの検索・選択は操作しない。
+        guard detailTab == .main else { return false }
         let inOtherTextField = !searchFieldFocused && (NSApp.keyWindow?.firstResponder is NSText)
         if flags == .command, lowercasedCharacters == "f" {
             guard !inOtherTextField else { return false }
@@ -575,22 +607,21 @@ struct SessionDetailView: View {
     /// transcriptLines 未ロードの間も何もしない(呼び出し元を複数用意しているので、
     /// 条件が揃ったタイミングのどれかで拾える)。
     private func revealIfRequested() {
-        guard let proxy = scrollProxy,
+        guard displayedSessionID == session.id, let proxy = scrollProxy,
             let request = model.transcriptRevealRequest, request.sessionID == session.id,
             !transcriptLines.isEmpty
         else { return }
+        // 停止直後の書き込みが終わる前に、暫定の末尾をジャンプ先として確定しない。
+        if model.lastEndedSessionID == session.id && model.engine.isTearingDown { return }
         model.transcriptRevealRequest = nil
-
-        // 比較の前に stamp で安定ソートしておく。ファイルは基本的に時刻順で書かれるが、
-        // 将来なんらかの事情で順不同になっても「以降で最初の行」の選択が壊れないようにするため。
-        let stamped = transcriptLines.filter { $0.stamp != nil }.sorted { $0.stamp! < $1.stamp! }
-        guard let target = stamped.first(where: { $0.stamp! >= request.time }) ?? stamped.last
+        detailTab = .main
+        guard let targetID = request.targetID(in: transcriptLines, start: session.startDate, offset: \.offset)
         else { return }
 
         // 指定時刻を見せるためのジャンプなので、再生位置への自動追従とは競合させない
         // (追従が生きていると、次に再生位置が進んだ瞬間にここへスクロールし直されてしまう)。
         followsPlayback = false
-        revealCoordinator.reveal(target.id, proxy: proxy)
+        revealCoordinator.reveal(targetID, proxy: proxy)
     }
 
     /// 追従を切った後に戻るための唯一の導線。追従できている間は出さない
@@ -606,7 +637,7 @@ struct SessionDetailView: View {
             } label: {
                 Label("再生位置へ戻る", systemImage: "arrow.down.circle")
             }
-            .buttonStyle(.hcSecondary)
+            .skinButtonStyle(.secondary, clay: .secondary)
             .controlSize(.small)
             .padding(.bottom, 12)
             .transition(.opacity)
@@ -660,6 +691,7 @@ struct SessionDetailView: View {
                             if transcript.isEmpty {
                                 Text("(文字起こしなし)")
                                     .foregroundStyle(.secondary)
+                                    .clayForeground(HCClay.subText)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             } else {
                                 // 見えている行だけを作る。長い会議は数百行になり、
@@ -697,7 +729,8 @@ struct SessionDetailView: View {
                     }
                 }
             }
-            .padding()
+            .modifier(ClayListPadding())
+            .skinGroupBox()
             .id(Self.contentTop)
         }
         // 手でスクロールした時点で追従をやめる。読み返している最中に表示位置を
@@ -886,13 +919,10 @@ struct SessionDetailView: View {
         keyCode: UInt16, flags: NSEvent.ModifierFlags, lowercasedCharacters: String?,
         eventWindowID: ObjectIdentifier?
     ) -> Bool {
-        // ローカル監視はアプリ内の全ウィンドウの keyDown に掛かる。自分(= このビューが
-        // 乗っている model.mainWindow)宛てのキーだけを対象にしないと、質問応答パネル
-        // (CodeImpactOverlay、別ウィンドウの NSPanel)がキーになっている間の Esc/Cmd+C まで
-        // 横取りし、パネル側の onExitCommand などへ届かなくなる。
         guard let ownWindow = model.mainWindow, eventWindowID == ObjectIdentifier(ownWindow) else {
             return false
         }
+        guard detailTab == .main else { return false }
         // フォーカスが他のテキスト編集欄(改名フィールドや決定事項の修正シートなど)にある間は
         // 素通しし、そちらの Cmd+C を奪わない。
         guard !(NSApp.keyWindow?.firstResponder is NSText) else { return false }
@@ -916,6 +946,7 @@ struct SessionDetailView: View {
     /// 書き出し中(exporting)は畳まない。処理自体は裏で続いているため、ここで false に
     /// 戻すと二重に走らせられてしまう。
     private func resetForNewSession() {
+        revealCoordinator.cancel()
         displayedSessionID = session.id
         summaryError = nil
         shareNotice = nil
@@ -1092,23 +1123,6 @@ struct SessionDetailView: View {
                 }
                 Button("キャンセル", role: .cancel) {}
             }
-        }
-    }
-
-    /// この会話について AI に質問するパネルを開くボタン。エージェント CLI(claude/codex)を
-    /// 1つも検出できていなければ、押しても何もできないので出さない
-    /// (summarizeButton の availableAgentCLIs 判定と同じパターン)。
-    @ViewBuilder
-    private var codeImpactButton: some View {
-        if !availableAgentCLIs.isEmpty {
-            let hasTranscript = !(transcript?.isEmpty ?? true)
-            Button {
-                model.openCodeImpactPanel(for: session)
-            } label: {
-                Label("質問", systemImage: "questionmark.bubble")
-            }
-            .disabled(!hasTranscript)
-            .help(hasTranscript ? "この会話について AI に質問します" : "文字起こしがありません")
         }
     }
 
@@ -1624,8 +1638,7 @@ struct PlayerView: View {
 
             channelPicker
         }
-        .padding(.horizontal)
-        .padding(.vertical, 10)
+        .modifier(ClayPlayerBarChrome())
     }
 
     /// 鳴らす音の選択。相手の音も録ったセッションにしか出さない
@@ -1657,4 +1670,23 @@ struct PlayerView: View {
 func formatPlaybackTime(_ time: TimeInterval) -> String {
     let seconds = Int(time.rounded())
     return String(format: "%d:%02d", seconds / 60, seconds % 60)
+}
+
+/// 再生バーの余白。クレイは、へこんだ錠剤形の溝に収める。
+private struct ClayPlayerBarChrome: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .clayInsetCapsule()
+                .padding(.horizontal, 22)
+                .padding(.bottom, 10)
+        } else {
+            content
+                .padding(.horizontal)
+                .padding(.vertical, 10)
+        }
+    }
 }

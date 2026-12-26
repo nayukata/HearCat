@@ -204,12 +204,13 @@ struct SettingsView: View {
             // tint を渡しても帯の色までは変わらない。
             List(SettingsPage.allCases, selection: $page) { item in
                 Label(item.title, systemImage: item.symbol)
-                    .foregroundStyle(page == item ? Color.white : HCColor.textPrimary)
+                    .foregroundStyle(
+                        settings.isClay
+                            ? HCClay.text : (page == item ? Color.white : HCColor.textPrimary))
                     .tag(item)
-                    .listRowBackground(
-                        RoundedRectangle(cornerRadius: HCRadius.control)
-                            .fill(page == item ? HCColor.cinnamon : Color.clear))
+                    .listRowBackground(sidebarRowBackground(item))
             }
+            .modifier(ClaySettingsBackground(color: HCClay.window))
             .navigationSplitViewColumnWidth(176)
         } detail: {
             switch page ?? .general {
@@ -248,6 +249,24 @@ struct SettingsView: View {
         }
     }
 
+    /// 一覧の行の帯。標準は元のシナモン色の塗り、クレイは選んでいる行だけ浮いた面にする。
+    @ViewBuilder
+    private func sidebarRowBackground(_ item: SettingsPage) -> some View {
+        if settings.isClay {
+            if page == item {
+                Color.clear
+                    .clay(radius: 14, depth: .low)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+            } else {
+                Color.clear
+            }
+        } else {
+            RoundedRectangle(cornerRadius: HCRadius.control)
+                .fill(page == item ? HCColor.cinnamon : Color.clear)
+        }
+    }
+
     /// 「ようこそ」など他画面からの `showSettings(page:)` 指定を、開いているタブへ反映する。
     /// 消費したら nil に戻し、次に素の showSettings() で開いたときに古い指定が残らないようにする。
     private func applyPendingSettingsPage() {
@@ -272,7 +291,7 @@ struct SettingsView: View {
 
     /// 1回の記録の始まり方・名前の付き方・終わり方をまとめるページ。
     private var sessionTab: some View {
-        Form {
+        SettingsForm {
             Section {
                 Toggle("カレンダーの予定名を自動で付ける", isOn: $settings.calendarNaming)
                     .pointingHandOnHover()
@@ -309,7 +328,7 @@ struct SettingsView: View {
     }
 
     private var generalTab: some View {
-        Form {
+        SettingsForm {
             Section {
                 Toggle("ログイン時に HearCat を起動", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, newValue in
@@ -333,6 +352,19 @@ struct SettingsView: View {
                 Text("起動")
             } footer: {
                 settingsFooter("Mac にログインしたとき、メニューバーに自動で常駐します。システム設定 > 一般 > ログイン項目からも変更できます。")
+            }
+
+            Section {
+                Picker("スタイル", selection: $settings.appearanceStyle) {
+                    ForEach(AppearanceStyle.allCases, id: \.self) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
+                .pointingHandOnHover()
+            } header: {
+                Text("外観")
+            } footer: {
+                settingsFooter("メニューバーのパネルと、履歴ウィンドウのサイドバーとグループ画面に反映されます。")
             }
 
             storageSection
@@ -359,7 +391,7 @@ struct SettingsView: View {
     /// Google Drive への書き出しの設定。ログイン・書き出す中身・自動書き出しの対象。
     private var driveTab: some View {
         let account = model.driveAccount
-        return Form {
+        return SettingsForm {
             Section {
                 if !account.isAvailable {
                     Text("このバージョンの HearCat では、Google Drive への書き出しを使えません。")
@@ -465,7 +497,7 @@ struct SettingsView: View {
 
     /// 手元のバージョン・更新の実行・最近何が変わったかをまとめるページ。
     private var updateTab: some View {
-        Form {
+        SettingsForm {
             Section {
                 LabeledContent("バージョン") {
                     HStack(spacing: 8) {
@@ -911,7 +943,7 @@ struct SettingsView: View {
     }
 
     private var audioTab: some View {
-        Form {
+        SettingsForm {
             Section {
                 Picker("入力デバイス", selection: $settings.micDeviceUID) {
                     ForEach(inputDevices) { option in
@@ -949,7 +981,7 @@ struct SettingsView: View {
     }
 
     private var aiTab: some View {
-        Form {
+        SettingsForm {
             Section {
                 autoSummaryEnginePicker
                 // 選択中のエンジンが Claude/Codex の時だけ、そのモデル入力欄を出す
@@ -988,7 +1020,7 @@ struct SettingsView: View {
             } header: {
                 Text("会話について質問")
             } footer: {
-                settingsFooter("ホットキーや履歴画面から開くパネルで、AI が文字起こしを読んで質問に答えます。資料フォルダを紐付けたグループでは、資料の中身とも照合します。資料は読み取るだけで書き換えません。質問した時だけ動きます。空欄なら Claude や Codex 側の設定を使います。")
+                settingsFooter("質問すると、AI に会議の文字起こしも渡します。会議の内容を確認したり、一般的な質問やアイデアの相談をしたりできます。資料フォルダを紐付けたグループでは、必要に応じて資料も参照します。資料は読み取るだけで書き換えません。質問した時だけ動きます。空欄なら Claude や Codex 側の設定を使います。")
             }
 
             Section {
@@ -1021,7 +1053,7 @@ struct SettingsView: View {
     }
 
     private var hotkeyTab: some View {
-        Form {
+        SettingsForm {
             Section {
                 ForEach(HotkeyAction.allCases) { action in
                     LabeledContent(action.label) {
@@ -1730,6 +1762,41 @@ private extension SessionStore.MediaDeletionTarget {
         case .audioAndVideo: return "音声と録画"
         case .audioOnly: return "音声"
         case .videoOnly: return "録画"
+        }
+    }
+}
+
+/// 設定ページの Form。標準は素の Form。クレイは、地を敷いて行を面の色にし、スイッチと既定ボタンをクレイにする。
+/// Form の行はシステムが組むため、セクションごとに浮かせることはできず、面の色の行を並べる。
+private struct SettingsForm<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if AppSettings.shared.isClay {
+            Form {
+                Group { content }
+                    .listRowBackground(HCClay.surface)
+            }
+            .clayLabeledToggleStyle()
+            .claySecondaryButtons()
+            .modifier(ClaySettingsBackground(color: HCClay.ground))
+        } else {
+            Form { content }
+        }
+    }
+}
+
+private struct ClaySettingsBackground: ViewModifier {
+    let color: Color
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content
+                .scrollContentBackground(.hidden)
+                .background(color)
+        } else {
+            content
         }
     }
 }

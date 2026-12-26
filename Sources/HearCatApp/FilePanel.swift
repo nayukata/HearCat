@@ -8,10 +8,7 @@ import AppKit
 /// 今フォーカスのあるスクリーンへ寄せる。
 enum FilePanel {
     /// パネルを出して、閉じられるまで待つ。
-    /// window にはパネルを貼り付ける親を渡す。メニューバーのパネルや、質問応答パネル
-    /// (CodeImpactOverlayController、会議アプリの手前に出す非アクティブパネル)のように、
-    /// フォーカスが移ると閉じてしまう・シートを貼るのに適さないウィンドウは親にできないため
-    /// nil を渡すこと。
+    /// フォーカスが移ると閉じてしまうメニューバーのパネルからは、親を nil にする。
     @MainActor
     static func present(
         _ panel: NSSavePanel, from window: NSWindow?
@@ -20,10 +17,7 @@ enum FilePanel {
             // 親が無い場合の保険。panel.center() はまだ画面に出したことのないウィンドウに
             // 対しては「メイン画面(メニューバーのある画面)」を基準に置くため、作業中の
             // ディスプレイがそれと異なるマルチディスプレイ環境では、呼び出し元から離れた
-            // 画面にパネルが現れてしまう(質問応答パネルからの資料フォルダ紐付けで実際に
-            // 再発した不具合)。マウスカーソルのある画面(取得できなければメイン画面)を
-            // 基準に明示配置する(CodeImpactOverlayController.positionNearTopRight() と
-            // 同じ考え方)。
+            // 画面にパネルが現れてしまう。マウスカーソルのある画面を基準に明示配置する。
             positionOnMouseScreen(panel)
             return panel.runModal()
         }

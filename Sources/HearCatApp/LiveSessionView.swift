@@ -4,20 +4,43 @@ import SwiftUI
 /// 進行中セッションのライブ表示。LP のヒーローにある「HearCat — ライブ」ウィンドウと同じ見た目。
 /// 確定した発話に加えて、喋っている途中の暫定テキストを薄い色で出す(ファイルには確定分しか書かれない)。
 struct LiveSessionView: View {
-    let model: AppModel
+    @Bindable var model: AppModel
 
     /// 質問応答パネルからのジャンプで、今フェード中にハイライトしている行(LiveTimeline.Row.id)。
     /// 収束スクロール・点灯・フェード消灯の一連の演出は RevealCoordinator
     /// (SessionDetailView と共有)に委ねる。
     @State private var revealCoordinator = RevealCoordinator<String>()
 
+    @State private var atBottom = true
+    private var clay: Bool { model.settings.isClay }
+
     var body: some View {
         VStack(spacing: 0) {
             bar
-            Rectangle().fill(HCColor.lift(0.1)).frame(height: 1)
-            transcriptList
+            if !clay { Rectangle().fill(HCColor.lift(0.1)).frame(height: 1) }
+            if hasCodeImpactAgent {
+                DetailTabBar(
+                    options: [
+                        (value: .main, title: "文字起こし"),
+                        (value: .chat, title: "AI チャット"),
+                        (value: .decisions, title: "決まったこと"),
+                    ],
+                    selection: $model.liveDetailTab, clay: model.settings.isClay)
+                if !clay { Rectangle().fill(HCColor.lift(0.1)).frame(height: 1) }
+            }
+            // 文字起こしは AI チャットを開いている間も組み立てたままにする(時刻から飛ぶため)。
+            ZStack {
+                transcriptList
+                    .detailTabVisibility(model.liveDetailTab == .main)
+                CodeImpactChatTab(model: model, target: .live, active: model.liveDetailTab == .chat)
+                if model.liveDetailTab == .decisions {
+                    PanelDecisionsTab(model: model, session: nil)
+                }
+            }
         }
-        .background(HCColor.panel)
+        .background(clay ? Color.clear : HCColor.panel)
+        .clayForeground(HCClay.text)
+        .modifier(ClayContainer())
     }
 
     private var bar: some View {
@@ -27,7 +50,7 @@ struct LiveSessionView: View {
                 .frame(width: 15, height: 15)
             Text("HearCat — ライブ")
                 .font(HCFont.callout)
-                .foregroundStyle(HCColor.textDim)
+                .foregroundStyle(HCSkinColor.textDim)
             EQBars(active: model.status.transcribing)
             if model.status.recording {
                 RecBadge()
@@ -45,19 +68,6 @@ struct LiveSessionView: View {
                 get: { model.screenSwitchOn },
                 set: { model.setScreenRecording($0) }))
                 .pointingHandOnHover()
-            if !AgentCLIDetector.shared.availableCLIs.isEmpty {
-                Button {
-                    model.openCodeImpactPanel()
-                } label: {
-                    Image(systemName: "questionmark.bubble")
-                        .frame(width: 16, height: 16)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("AI に質問")
-                .disabled(!model.status.transcribing)
-                .pointingHandOnHover(disabled: !model.status.transcribing)
-            }
             if !model.liveFinals.isEmpty {
                 CopyButton {
                     model.liveFinals.map(TranscriptWriter.line(for:)).joined(separator: "\n")
@@ -68,11 +78,14 @@ struct LiveSessionView: View {
             }
             .pointingHandOnHover()
         }
+        .clayLabeledToggleStyle()
+        .claySecondaryButtons()
         .toggleStyle(.switch)
         .controlSize(.small)
         .tint(HCColor.accent)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, clay ? 22 : 16)
+        .padding(.top, clay ? 20 : 10)
+        .padding(.bottom, clay ? 14 : 10)
     }
 
     private var transcriptList: some View {
@@ -82,10 +95,6 @@ struct LiveSessionView: View {
         return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if let error = model.status.systemAudioError {
-                        Label(error, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                    }
                     // 並びは LiveTimeline が管理する(一度出た行はその場から動かさない)。
                     ForEach(model.liveTimeline.rows) { row in
                         TranscriptRowView(
@@ -102,8 +111,43 @@ struct LiveSessionView: View {
             }
             // 開いた瞬間から最新の発話が見えるよう、初期位置は最下部にする。
             .defaultScrollAnchor(.bottom)
-            .onChange(of: model.liveTimeline.rows) {
-                proxy.scrollTo("bottom")
+            .overlay {
+                if model.liveTimeline.rows.isEmpty {
+                    if model.status.transcribing {
+                        ContentUnavailableView("発話を待っています", systemImage: "waveform")
+                    } else {
+                        ContentUnavailableView(
+                            "文字起こしはオフです", systemImage: "waveform.slash",
+                            description: Text("画面上部の「文字起こし」をオンにすると、ここに発言が表示されます。"))
+                    }
+                }
+            }
+            .safeAreaInset(edge: .top) {
+                if let error = model.status.systemAudioError {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .padding(12)
+                }
+            }
+            .defaultScrollAnchor(atBottom ? .bottom : .top, for: .sizeChanges)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 24
+            } action: { _, newValue in
+                atBottom = newValue
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom && !model.liveTimeline.rows.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo("bottom", anchor: .bottom)
+                        }
+                    } label: {
+                        Label("最新へ", systemImage: "arrow.down.circle")
+                    }
+                    .skinButtonStyle(.secondary, clay: .secondary)
+                    .controlSize(.small)
+                    .padding(12)
+                }
             }
             // ライブ画面は選択が切り替わるたびに作り直される(履歴側の SessionDetailView と違い
             // インスタンスを使い回さない)ため、初回表示の時点で既にジャンプ要求が
@@ -121,18 +165,16 @@ struct LiveSessionView: View {
         guard let request = model.transcriptRevealRequest, request.sessionID == MainWindow.liveID
         else { return }
         model.transcriptRevealRequest = nil
+        // AI チャットから飛んできたときは、文字起こしのタブへ戻す。
+        model.liveDetailTab = .main
 
-        // 認識中(volatile)の行は確定した時刻を持たず、比較の対象にならない。rows の並びは
-        // 「席が固定」の都合で必ずしも時刻順ではないため、比較の前に time で安定ソートしておく
-        // (SessionDetailView の stamp ソートと同じ理由: 選択が並び順に左右されないようにする)。
-        let finalized = model.liveTimeline.rows.filter { !$0.volatile }.sorted { $0.time < $1.time }
-        guard
-            let target = finalized.first(where: {
-                TranscriptWriter.timeString(from: $0.time) >= request.time
-            }) ?? finalized.last
+        let rows = model.liveTimeline.rows.filter { !$0.volatile }
+        guard let start = model.liveSessionStartDate ?? model.status.startedAt ?? rows.map(\.time).min(),
+            let id = request.targetID(in: rows, start: start, offset: {
+                $0.time.timeIntervalSince1970.rounded(.down) - start.timeIntervalSince1970.rounded(.down)
+            })
         else { return }
-
-        revealCoordinator.reveal(target.id, proxy: proxy)
+        revealCoordinator.reveal(id, proxy: proxy)
     }
 
     /// 行頭に出す経過時間のラベル。time が nil(認識中の行)ならそのまま「認識中」。

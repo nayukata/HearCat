@@ -32,19 +32,6 @@ enum CodeImpactAnalysisState {
     case failed(String)
 }
 
-/// 質問パネルのタブ。
-enum CodeImpactPanelTab: String, CaseIterable {
-    case transcript
-    case ask
-    case decisions
-}
-
-/// パネル内の「文字起こし」タブへの一方向のジャンプ要求。token は同じ時刻への連続要求も別の要求にする。
-struct CodeImpactPanelReveal: Equatable {
-    let time: String
-    let token = UUID()
-}
-
 /// 「ここまでをまとめる」の状態。ライブ対象でだけ使う。
 enum MeetingBriefState {
     case idle
@@ -75,12 +62,30 @@ struct CodeImpactTurn: Identifiable {
 /// ジャンプしてほしいという一方向リクエスト。mainWindowSelectionRequest と同じ「受け取った側が
 /// 消費して nil に戻す」方式(SessionDetailView / LiveSessionView 側が、自分の表示している
 /// セッションと sessionID が一致する時だけ消費する)。
-/// time は "HH:MM:SS"(AppModel.revealTranscript が "HH:MM" 指定を補ってから積む)。
+/// 分単位の引用と秒まで指定された引用を区別できるよう、時刻は元の精度で渡す。
 /// タプルではなく struct にしているのは、SwiftUI の onChange(of:) が Equatable を要求するため
 /// (素のタプルは == 演算子は使えても Equatable 適合そのものは持たない)。
 struct TranscriptRevealRequest: Equatable {
     let sessionID: String
     let time: String
+
+    // 日付をまたぐ会議では、時計の表示順と発言順が一致しない。
+    func targetID<Row: Identifiable>(
+        in rows: [Row], start: Date, offset: (Row) -> TimeInterval?
+    ) -> Row.ID? {
+        guard let seconds = TranscriptParser.offsetSeconds(
+            forWallClock: time, sessionStart: start, allowDayCrossing: true)
+        else { return nil }
+        let timed = rows.compactMap { row in offset(row).map { (row.id, $0) } }
+        let ordered = timed.sorted { $0.1 < $1.1 }
+        // 例: 12:00:30 開始の会議で、秒を省いた 12:00 は翌日ではなく最初の発言を指す。
+        if seconds > 24 * 60 * 60 - 60, time.split(separator: ":").count == 2,
+            let last = ordered.last, last.1 < Double(seconds)
+        {
+            return ordered.first?.0
+        }
+        return (ordered.first { $0.1 >= Double(seconds) } ?? ordered.last)?.0
+    }
 }
 
 /// セッション開始時にどのグループへ入れるかの指示。
@@ -264,12 +269,14 @@ final class AppModel {
     private(set) var codeImpactQuestion: String?
     /// 同じ会議のあいだの Q&A 履歴。追加質問で前のやり取りが画面から消えないよう、完了した調査を積んでいく。
     private(set) var codeImpactTurns: [CodeImpactTurn] = []
+    /// 対象ごとの会話を、アプリを終了するまでメモリに預けておく置き場(鍵は effectiveCodeImpactTargetKey)。
+    /// 対象を切り替えて戻ったときに続きから話せるようにする。ディスクには書かない。
+    @ObservationIgnored private var codeImpactConversations: [String: CodeImpactConversation] = [:]
     /// 履歴がある状態で進行中のターンが完了しなかった(失敗した)ときのエラー文言。
     /// 全画面の失敗表示ではなく会話の流れの中に出し、次の調査開始で消す。
     private(set) var codeImpactTurnError: String?
     @ObservationIgnored private var codeImpactTask: Task<Void, Never>?
     @ObservationIgnored private var codeImpactRequestID: UUID?
-    @ObservationIgnored private var codeImpactOverlayController: CodeImpactOverlayController?
     /// claude/codex の会話セッション ID(--resume / exec resume で継続する)。
     /// 同じ会議のあいだだけ持ち回す。
     @ObservationIgnored private var codeImpactSessionID: String?
@@ -313,10 +320,6 @@ final class AppModel {
     /// trim、未選択・空・ChoicesView が isInteractive でない間は nil。
     var codeImpactPendingChoiceAnswer: String?
 
-    /// パネルで開いているタブ。開くたびに質問タブへ戻す(presentCodeImpactPanelAfterTargetSwitch)。
-    var codeImpactPanelTab: CodeImpactPanelTab = .ask
-    /// 時刻チップから「文字起こし」タブへのジャンプ要求。タブ側が受け取ったら nil に戻す。
-    var codeImpactPanelReveal: CodeImpactPanelReveal?
     /// 「決まったこと」タブの「ここまでをまとめる」の状態。ボタンを押したときだけ動かす。
     private(set) var meetingBriefState: MeetingBriefState = .idle
     @ObservationIgnored private var meetingBriefTask: Task<Void, Never>?
@@ -325,8 +328,6 @@ final class AppModel {
     @ObservationIgnored private var meetingBriefSessionDirectory: String?
     /// 「もう一度まとめる」の実行前にあった結果。実行中に中止したらこれに戻す。
     @ObservationIgnored private var meetingBriefPrevious: MeetingBriefState?
-    /// パネルが画面に出ているか。閉じている間は、見えないタブの描画更新を止めるために使う。
-    var codeImpactPanelVisible = false
 
     /// 手元のまとめが、いま進行中の会議のものか。会議が終わった後や別の会議では false。
     var meetingBriefMatchesLiveSession: Bool {
@@ -391,7 +392,7 @@ final class AppModel {
         didSet {
             guard needsHistoryWindow, openWindowAction != nil else { return }
             needsHistoryWindow = false
-            showHistory()
+            showHistory(selecting: mainWindowSelectionRequest)
         }
     }
 
@@ -405,6 +406,7 @@ final class AppModel {
     /// 確定分の時系列(コピー用。ファイルと同じ発話開始時刻順)。
     private(set) var liveFinals: [TranscriptSegment] = []
     private(set) var liveTimeline = LiveTimeline()
+    var liveDetailTab: DetailScreenTab = .main
 
     /// MainWindow へ「この選択にしてほしい」と伝えるための一方向リクエスト。
     /// MainWindow が受け取ったら nil に戻す(ウィンドウを開き直しても再送されないように)。
@@ -508,6 +510,9 @@ final class AppModel {
             guard let self else { return }
             self.status = status
             if !status.active {
+                liveDetailTab = .main
+                if mainWindowSelectionRequest == MainWindow.liveID { mainWindowSelectionRequest = nil }
+                if transcriptRevealRequest?.sessionID == MainWindow.liveID { transcriptRevealRequest = nil }
                 resolveLiveOnlyHealthIssues()
                 cancelScreenRequest()
                 screenTargetLabel = nil
@@ -1261,6 +1266,14 @@ final class AppModel {
         // 停止完了後は status.sessionID が消えるため、遷移先として使えるよう先に控える。
         lastEndedSessionID = status.sessionID
         let startedAt = status.startedAt
+        // ライブ対象の質問は、止めたあとも同じ会議の過去セッションとして続ける。
+        // 停止でライブの鍵(進行中のセッションのパス)が消える前に対象を固定しないと、
+        // 会話を預ける先が無くなり、終わった会議を開いても見えなくなる。
+        if codeImpactTargetGroup == nil, codeImpactTargetDirectory == nil,
+            let liveDirectory = status.sessionDirectory
+        {
+            codeImpactTargetDirectory = liveDirectory
+        }
         await engine.stop()
         liveTimeline.clearVolatiles()
         micLevel = 0
@@ -1533,73 +1546,145 @@ final class AppModel {
         return effectiveCodeImpactSessionDirectory
     }
 
-    /// パネルヘッダーに出す対象セッションの表示名。過去セッション対象のときだけ非 nil を返す
-    /// (ライブ・グループ対象はヘッダー側で別に文言を出す)。
-    var codeImpactTargetSessionName: String? {
-        guard let targetDirectory = codeImpactTargetDirectory,
-            let session = sessions.first(where: { $0.directory.path == targetDirectory })
-        else { return nil }
-        return session.name.isEmpty ? SessionRow.untitledPlaceholder : session.name
-    }
-
-    /// 質問パネルの対象。switchCodeImpactTarget の引数専用(状態そのものは
-    /// codeImpactTargetDirectory / codeImpactTargetGroup の2つの optional で持つ。
-    /// UI 側からの参照は無いため private)。
-    private enum CodeImpactTargetKind: Equatable {
+    /// 質問パネルの対象。状態そのものは codeImpactTargetDirectory / codeImpactTargetGroup の
+    /// 2つの optional で持ち、これは切り替えの引数にだけ使う。
+    enum CodeImpactTargetKind: Hashable {
         case live
         case session(String)
         case group(String)
     }
 
+    /// 1つの対象が持つ会話の状態。対象を離れるときに預け、戻ったときに書き戻す。
+    private struct CodeImpactConversation {
+        var turns: [CodeImpactTurn]
+        var question: String?
+        var sessionID: String?
+        var sessionEngine: AgentCLI?
+        var sessionTargetKey: String?
+        var sentTranscriptLength: Int?
+        var sectionOverrides: [String: Bool]
+        var activeReferenceFolder: String?
+    }
+
+    /// セッションのディレクトリやグループ名が変わったとき、預けた会話と現在の対象の鍵を
+    /// 新しい名前へ付け替える。付け替えないと、名前変更や移動のたびに会話が見えなくなり、
+    /// 古い鍵の預かりだけが残る。
+    private func retargetCodeImpactKeys(_ map: (String) -> String) {
+        var rekeyed: [String: CodeImpactConversation] = [:]
+        for (key, conversation) in codeImpactConversations {
+            var conversation = conversation
+            conversation.sessionTargetKey = conversation.sessionTargetKey.map(map)
+            rekeyed[map(key)] = conversation
+        }
+        codeImpactConversations = rekeyed
+        codeImpactChatDrafts = Dictionary(
+            codeImpactChatDrafts.map { (map($0.key), $0.value) }, uniquingKeysWith: { first, _ in first })
+        codeImpactTargetDirectory = codeImpactTargetDirectory.map(map)
+        codeImpactSessionTargetKey = codeImpactSessionTargetKey.map(map)
+    }
+
     /// 質問パネルの対象を切り替える。実効対象(effectiveCodeImpactTargetKey)が実際に変わる
-    /// 場合だけ、進行中の調査をキャンセルし Q&A 履歴などをクリアする。実効対象が変わらないなら
-    /// 何もリセットしない(同じセッション/グループのボタンを連打しても、進行中の調査や
-    /// 完了済みスレッドが消えないようにするため)。
+    /// 場合だけ、進行中の調査をキャンセルし、いまの会話を預けて切替先の会話に差し替える。
+    /// 実効対象が変わらないなら何もしない(同じセッション/グループのボタンを連打しても、
+    /// 進行中の調査や完了済みスレッドが消えないようにするため)。
+    ///
+    /// 進行中の調査は預ける前に必ず止める。調査の Task は完了時に「いまの」会話へ結果を
+    /// 書き込む作りなので、走らせたまま切り替えると A の回答が B の履歴に混ざる。
     private func switchCodeImpactTarget(to newTarget: CodeImpactTargetKind) {
         let previousKey = effectiveCodeImpactTargetKey
         switch newTarget {
         case .live:
             codeImpactTargetDirectory = nil
             codeImpactTargetGroup = nil
-            codeImpactTargetGroupSessionCount = nil
         case .session(let path):
             codeImpactTargetDirectory = path
             codeImpactTargetGroup = nil
-            codeImpactTargetGroupSessionCount = nil
         case .group(let folder):
             codeImpactTargetDirectory = nil
             codeImpactTargetGroup = folder
-            codeImpactTargetGroupSessionCount = sessions.filter { $0.folder == folder }.count
         }
-        guard effectiveCodeImpactTargetKey != previousKey else { return }
+        let newKey = effectiveCodeImpactTargetKey
+        guard newKey != previousKey else { return }
         cancelCodeImpactAnalysis()
-        cancelMeetingBrief(discardResult: true)
-        codeImpactPanelReveal = nil
-        codeImpactTurns = []
-        codeImpactQuestion = nil
-        codeImpactSessionID = nil
-        codeImpactSessionEngine = nil
-        codeImpactSessionTargetKey = nil
-        codeImpactSentTranscriptLength = nil
+        // 進行中の会議が無いライブ対象は鍵が無く、預け先も取り出し元も無い。
+        // 何も話していない対象は預けない(対象を眺めただけの鍵が溜まるのを避ける)。
+        if let previousKey, !(codeImpactTurns.isEmpty && (codeImpactQuestion ?? "").isEmpty) {
+            codeImpactConversations[previousKey] = CodeImpactConversation(
+                turns: codeImpactTurns, question: codeImpactQuestion,
+                sessionID: codeImpactSessionID, sessionEngine: codeImpactSessionEngine,
+                sessionTargetKey: codeImpactSessionTargetKey,
+                sentTranscriptLength: codeImpactSentTranscriptLength,
+                sectionOverrides: codeImpactSectionOverrides,
+                activeReferenceFolder: codeImpactActiveReferenceFolder)
+        }
+        if let previousKey, codeImpactTurns.isEmpty, (codeImpactQuestion ?? "").isEmpty {
+            codeImpactConversations[previousKey] = nil
+        }
+        let restored = newKey.flatMap { codeImpactConversations[$0] }
+        codeImpactTurns = restored?.turns ?? []
+        codeImpactQuestion = restored?.question
+        codeImpactSessionID = restored?.sessionID
+        codeImpactSessionEngine = restored?.sessionEngine
+        codeImpactSessionTargetKey = restored?.sessionTargetKey
+        codeImpactSentTranscriptLength = restored?.sentTranscriptLength
+        codeImpactSectionOverrides = restored?.sectionOverrides ?? [:]
+        codeImpactActiveReferenceFolder = restored?.activeReferenceFolder
         codeImpactPartialText = ""
         codeImpactStreamedModel = nil
         codeImpactActivity = nil
-        codeImpactSectionOverrides = [:]
+        // 会話が残っていれば続きの表示(completed)で、無ければ入力待ちで始める。
+        if let last = codeImpactTurns.last {
+            codeImpactAnalysisState = .completed(last.cli)
+        } else {
+            codeImpactAnalysisState = .idle
+        }
     }
 
-    /// 対象切り替え直後、いま使える状態かどうかをパネルへ反映する共通処理。
-    /// openCodeImpactPanel() と openCodeImpactPanel(for:) の両方から呼ぶ。
-    private func presentCodeImpactPanelAfterTargetSwitch() {
-        if meetingBriefSessionDirectory != status.sessionDirectory {
-            cancelMeetingBrief(discardResult: true)
+    func followCodeImpactTarget(_ target: CodeImpactTargetKind) {
+        // 進行中の会議を履歴から選んでも、同じ会話を引き継ぐ。
+        if case .session(let path) = target, path == status.sessionDirectory {
+            switchCodeImpactTarget(to: .live)
+        } else {
+            switchCodeImpactTarget(to: target)
         }
-        // メニューパネルはオーバーレイ(.floating)より上の階層に出るため、開いたままだと
-        // 質問パネルに被って「開いたのに前面に出ない」ように見える。showHistory と同じく
-        // 先に閉じる(ホットキー経由などで閉じている場合は何もしないので害はない)。
-        dismissPanel()
-        // 入口はどれも「質問」と名乗るため、前回どのタブを見ていても質問タブで開く。
-        codeImpactPanelTab = .ask
-        showCodeImpactOverlay()
+        // 調べられるかの確認(セッション一覧の走査と文字起こしの読み込み)はここでしない。
+        // 矢印キーで選択を動かすたびに走ると重く、実行で出た失敗表示も消えてしまう。
+        // 使えない対象は、質問を送った時点で従来どおり知らせる。
+    }
+
+    /// 履歴ウィンドウの AI チャットタブで入力途中の文章。対象の鍵ごとに持つ。
+    private var codeImpactChatDrafts: [String: String] = [:]
+    /// いまの対象の入力途中の文章。空にすると預かりも消す。
+    var codeImpactChatDraft: String {
+        get { codeImpactChatDrafts[effectiveCodeImpactTargetKey ?? ""] ?? "" }
+        set {
+            let key = effectiveCodeImpactTargetKey ?? ""
+            codeImpactChatDrafts[key] = newValue.isEmpty ? nil : newValue
+        }
+    }
+    /// AI チャットで選択肢を選んだあと、入力欄へフォーカスを戻す合図(ビュー側が数の変化を見る)。
+    var codeImpactInputFocusRequest = 0
+
+    /// 質問の対象が、引数の対象と同じものを指しているか。進行中のセッションは
+    /// ライブと過去セッションの二通りで表せるため、どちらもライブとして比べる。
+    func isCodeImpactTarget(_ target: CodeImpactTargetKind) -> Bool {
+        func normalized(_ kind: CodeImpactTargetKind) -> CodeImpactTargetKind {
+            if case .session(let path) = kind, path == status.sessionDirectory { return .live }
+            return kind
+        }
+        let current: CodeImpactTargetKind
+        if let group = codeImpactTargetGroup {
+            current = .group(group)
+        } else if let directory = codeImpactTargetDirectory {
+            current = .session(directory)
+        } else {
+            current = .live
+        }
+        return normalized(current) == normalized(target)
+    }
+
+    /// 入力待ち・失敗表示のとき、対象がいま調べられる状態かを反映する。
+    private func refreshCodeImpactIdleState() {
         switch codeImpactAnalysisState {
         case .idle, .failed:
             do {
@@ -1624,44 +1709,11 @@ final class AppModel {
         }
     }
 
-    /// ホットキーとメニューバーの共通入口。オーバーレイを開くだけで、調査は開始しない
-    /// (何を調べるかは入力欄からユーザーが決める。開いた瞬間に空のダイジェスト調査が
-    /// 走る旧挙動は、質問ファーストの UX に変えた際に廃止した)。
-    /// 調査中・結果表示中ならその画面を前面へ戻す。開いた時点で使えない状態
-    /// (文字起こし停止中など)だけは先に知らせる。
-    /// 対象は常にライブへ切り替える(過去対象からホットキーで戻った場合に、
-    /// 前の対象のスレッドが残ったままにならないように)。
-    func openCodeImpactPanel() {
-        switchCodeImpactTarget(to: .live)
-        presentCodeImpactPanelAfterTargetSwitch()
-    }
-
-    /// 履歴画面からの入口。対象セッションが今まさにライブ中のものと同じなら、
-    /// ライブ扱いとして openCodeImpactPanel() に委譲する(二重の対象表現を作らないため)。
-    /// それ以外は対象をそのセッションへ切り替えてパネルを出す。
-    func openCodeImpactPanel(for session: SessionInfo) {
-        guard session.directory.path != status.sessionDirectory else {
-            openCodeImpactPanel()
-            return
-        }
-        switchCodeImpactTarget(to: .session(session.directory.path))
-        presentCodeImpactPanelAfterTargetSwitch()
-    }
-
-    /// グループ画面からの入口。対象をそのグループ全体へ切り替えてパネルを出す
-    /// (セッション個別の openCodeImpactPanel(for:) と対になる)。
-    func openCodeImpactPanel(forGroup folder: String) {
-        switchCodeImpactTarget(to: .group(folder))
-        presentCodeImpactPanelAfterTargetSwitch()
-    }
-
-    /// 調査の開始(オーバーレイの送信・再試行・紐付け後の再開から呼ばれる)。
     /// question を渡すと質問特化のプロンプト、nil ならダイジェスト調査で走らせる。
     func requestCodeImpactAnalysis(question: String? = nil) {
         // nil も含めて上書きする。同意待ち・失敗からの再試行など、以後の続行処理は
         // すべてこの codeImpactQuestion を読むだけにするため、他のどのチェックよりも先に確定させる。
         codeImpactQuestion = question
-        showCodeImpactOverlay()
         if case .analyzing = codeImpactAnalysisState { return }
 
         let cli = selectedCodeImpactAgent
@@ -1724,18 +1776,10 @@ final class AppModel {
         }
     }
 
-    /// パネルを閉じる。裏で走っている質問と「ここまでをまとめる」はここで止める
-    /// (閉じても claude/codex のサブプロセスが走り続けないように)。
-    func dismissCodeImpactOverlay() {
-        cancelCodeImpactAnalysis()
-        cancelMeetingBrief()
-        codeImpactOverlayController?.close()
-    }
-
     /// 進行中の会議のここまでを、決まったこと・まだ決まっていないことに分けて AI に抜き出させる。
     /// ボタンを押したときだけ呼ぶ(定期実行しない)。押し直すと作り直す。
     func requestMeetingBrief() {
-        guard codeImpactTargetGroup == nil, codeImpactTargetDirectory == nil else { return }
+        guard status.active else { return }
         if case .running = meetingBriefState { return }
         let cli = selectedCodeImpactAgent
         guard settings.codeImpactConsented else {
@@ -1746,6 +1790,7 @@ final class AppModel {
     }
 
     func confirmMeetingBrief(using cli: AgentCLI) {
+        guard status.active, case .needsConsent(cli) = meetingBriefState else { return }
         settings.codeImpactConsented = true
         startMeetingBrief(using: cli)
     }
@@ -1767,7 +1812,11 @@ final class AppModel {
     private func startMeetingBrief(using cli: AgentCLI) {
         let transcript: String
         do {
-            transcript = try codeImpactContext().transcript
+            // チャットで別の会議を調査していても、まとめの対象は録音中の会議に限る。
+            guard status.active, status.transcribing, let directory = status.sessionDirectory else {
+                throw CodeImpactContextError.inactive
+            }
+            transcript = try sessionTranscript(directory: directory).text
         } catch {
             meetingBriefState = .failed(error.localizedDescription)
             return
@@ -1911,7 +1960,6 @@ final class AppModel {
         guard case .completed(let cli) = codeImpactAnalysisState else { return }
         guard !codeImpactTurns.isEmpty else { return }
         codeImpactQuestion = trimmed
-        showCodeImpactOverlay()
         startCodeImpactAnalysis(using: cli)
     }
 
@@ -2070,6 +2118,9 @@ final class AppModel {
                         scope: scope,
                         onEvent: onStreamEvent)
                 }
+                // 取り消し・対象切り替えで別の要求に替わった後は、この結果で何も書き換えない。
+                // 以下の会話の記録は、切替先の対象の状態に当たるため。
+                guard !Task.isCancelled, self?.codeImpactRequestID == requestID else { return }
                 let result = stream.result
                 if let sessionID = stream.sessionID {
                     self?.codeImpactSessionID = sessionID
@@ -2084,7 +2135,6 @@ final class AppModel {
                     // 送信済み位置は意味を持たない。
                     self?.codeImpactSentTranscriptLength = nil
                 }
-                guard !Task.isCancelled, self?.codeImpactRequestID == requestID else { return }
                 // 失敗・キャンセルでは積まない。ここに来た時点で成功が確定している。
                 self?.codeImpactTurns.append(
                     CodeImpactTurn(
@@ -2100,6 +2150,16 @@ final class AppModel {
                 self?.codeImpactRequestID = nil
             }
         }
+    }
+
+    private func sessionTranscript(directory: String) throws -> (session: SessionInfo, text: String) {
+        guard let session = SessionStore.list().first(where: { $0.directory.path == directory }) else {
+            throw CodeImpactContextError.sessionNotFound
+        }
+        guard let url = session.transcriptURL, let text = try? String(contentsOf: url, encoding: .utf8),
+            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { throw AgentSummarizeError.noTranscript }
+        return (session, text)
     }
 
     /// question は、単一セッション対象のとき約束・宿題の質問かを見て材料を広げるかの判定にだけ使う
@@ -2121,17 +2181,9 @@ final class AppModel {
             }
             sessionDirectory = liveDirectory
         }
-        guard let session = SessionStore.list().first(where: { $0.directory.path == sessionDirectory }) else {
-            throw CodeImpactContextError.sessionNotFound
-        }
+        let (session, transcript) = try sessionTranscript(directory: sessionDirectory)
         let referenceFolder = resolveCodeImpactReferenceFolder(
             session: session, sessionDirectory: sessionDirectory)
-        guard let transcriptURL = session.transcriptURL,
-            let transcript = try? String(contentsOf: transcriptURL, encoding: .utf8),
-            !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            throw AgentSummarizeError.noTranscript
-        }
         // グループに入っている会議への約束・宿題の質問だけ、同じグループの前の会議を材料に足す。
         // 識別子表は足した材料と同じ集合(対象 + 前の会議)から作る。後の会議は含めない:
         // 質問の対象は会議の時点の宿題で、後の会議を入れると回答が対象から離れる。
@@ -2415,13 +2467,6 @@ final class AppModel {
             このグループでこれまでに決まったこと(現在値のみ。[ ] の中は議題 id):
             \(index)
             """
-    }
-
-    private func showCodeImpactOverlay() {
-        if codeImpactOverlayController == nil {
-            codeImpactOverlayController = CodeImpactOverlayController(model: self)
-        }
-        codeImpactOverlayController?.show()
     }
 
     /// 自動要約を走らせる録音の最短の長さ。これより短い録音は試し録りや押し間違いが多く、
@@ -2849,7 +2894,11 @@ final class AppModel {
                 }
             }
         case .analyzeCodeImpact:
-            openCodeImpactPanel()
+            if status.active, status.transcribing, hasCodeImpactAgent {
+                showLiveSession(.chat)
+            } else {
+                showHistory()
+            }
         case .openHistory:
             showHistory()
         case .openSettings:
@@ -2883,6 +2932,19 @@ final class AppModel {
 
     // MARK: - ウィンドウ表示
 
+    func showLiveSession(_ tab: DetailScreenTab) {
+        guard status.active else { return }
+        if tab == .chat {
+            guard status.transcribing else { return }
+            if transcriptRevealRequest?.sessionID == MainWindow.liveID { transcriptRevealRequest = nil }
+            followCodeImpactTarget(.live)
+            refreshCodeImpactIdleState()
+        }
+        // 同じライブ画面が既に前面にあると、一覧の選択だけではタブが切り替わらない。
+        liveDetailTab = tab
+        showHistory(selecting: MainWindow.liveID)
+    }
+
     /// 履歴ウィンドウを開く。selecting を渡すと、そのセッションを選んだ状態で開く
     /// (停止直後にパネルから「要約を見る」で飛ぶ経路で使う)。
     func showHistory(selecting sessionID: String? = nil) {
@@ -2892,6 +2954,7 @@ final class AppModel {
         } else if status.active {
             // セッション中に開く場合は、既に開いたことのあるウィンドウでも必ずライブへ
             // 戻す(前回選んでいたセッションのまま止まってしまわないように)。
+            liveDetailTab = .main
             mainWindowSelectionRequest = MainWindow.liveID
         }
         guard let openWindowAction else {
@@ -2904,56 +2967,22 @@ final class AppModel {
         bringToFrontLater { AppModel.shared.mainWindow }
     }
 
-    /// 質問応答パネルの「根拠と補足」内のタイムスタンプから呼ばれる、履歴側へのジャンプの入口。
-    /// time は "HH:MM:SS" か "HH:MM"("HH:MM" は ":00" を補ってから積む。以後の比較はどこも
-    /// "HH:MM:SS" の文字列比較でよくなる)。
-    ///
-    /// 対象セッションは、質問パネルの対象(codeImpactTargetDirectory)と同じものを使う:
-    /// 非 nil ならその過去セッション、nil ならライブ。質問パネルは「いま何について聞いているか」
-    /// を codeImpactTargetDirectory で表しているため、ジャンプ先もそれに従うのが自然
-    /// (パネルを開いたまま対象を切り替えても、直前に見ていた回答のタイムスタンプは
-    /// その時点の対象のものなので食い違わない)。
-    ///
-    /// 対象セッションが見つからない、またはライブが既に終了している(status.sessionDirectory が
-    /// 無い)場合は何もしない。パネル側は表示中の回答から呼ぶだけなので、ここで
-    /// エラー表示までは持たない。
-    ///
-    /// グループ対象は単一のセッションに紐付かないため、時刻ジャンプは提供しない
-    /// (根拠のタイムスタンプがどのセッション由来か一意に決められないため)。
-    @MainActor
+    /// 回答や決定事項の時刻から、同じウィンドウの文字起こしへ移動する。
     func revealTranscript(atTime time: String) {
         guard codeImpactTargetGroup == nil else { return }
-        let normalizedTime = Self.normalizedRevealTime(time)
-        // パネルの「文字起こし」タブに対象の文字起こしがあれば、メインの窓は開かずパネル内で見せる。
-        if codeImpactPanelCanShowTranscript {
-            codeImpactPanelTab = .transcript
-            codeImpactPanelReveal = CodeImpactPanelReveal(time: normalizedTime)
-            return
-        }
         if let targetDirectory = codeImpactTargetDirectory {
             guard let session = sessions.first(where: { $0.directory.path == targetDirectory })
             else { return }
             showHistory(selecting: session.id)
-            transcriptRevealRequest = TranscriptRevealRequest(sessionID: session.id, time: normalizedTime)
+            transcriptRevealRequest = TranscriptRevealRequest(sessionID: session.id, time: time)
         } else {
             // ライブは「今まさに進行中」であることが前提。停止済みなら status.sessionDirectory は
             // 残っていても status.active は false になるため、そちらで判定する
             // (codeImpactContext() が同じ対象の解決に active を使っているのと合わせる)。
             guard status.active, status.sessionDirectory != nil else { return }
             showHistory(selecting: MainWindow.liveID)
-            transcriptRevealRequest = TranscriptRevealRequest(sessionID: MainWindow.liveID, time: normalizedTime)
+            transcriptRevealRequest = TranscriptRevealRequest(sessionID: MainWindow.liveID, time: time)
         }
-    }
-
-    /// パネルの「文字起こし」タブが表示できる文字起こしを持っているか。
-    /// ライブは確定した行が 1 つでもあるとき、保存済みセッションは文字起こしファイルがあるとき。
-    /// グループ対象は単一の文字起こしが無いので常に false。
-    var codeImpactPanelCanShowTranscript: Bool {
-        guard codeImpactTargetGroup == nil else { return false }
-        if let targetDirectory = codeImpactTargetDirectory {
-            return sessions.first(where: { $0.directory.path == targetDirectory })?.transcriptURL != nil
-        }
-        return status.active && liveTimeline.rows.contains { !$0.volatile }
     }
 
     /// グループ対象の回答(```promises フェンス)から、約束・完了の場面があった会議の文字起こしへ
@@ -2970,7 +2999,7 @@ final class AppModel {
             let session = sessions.first(where: { $0.id == meeting.sessionID })
                 ?? (sameMeeting.count == 1 ? sameMeeting.first : nil)
         else { return }
-        let target = time.map(Self.normalizedRevealTime) ?? TranscriptWriter.timeString(from: session.startDate)
+        let target = time ?? TranscriptWriter.timeString(from: session.startDate)
         showHistory(selecting: session.id)
         transcriptRevealRequest = TranscriptRevealRequest(sessionID: session.id, time: target)
     }
@@ -3018,12 +3047,6 @@ final class AppModel {
             "経緯カードの時刻クリック: dir=\(entry.sessionDirectoryName, privacy: .public)")
         guard let session = postDecisionEntryReveal(entry, folder: folder) else { return }
         showHistory(selecting: session.id)
-    }
-
-    /// "HH:MM" を "HH:MM:SS" に補う("00" 秒扱い)。既に "HH:MM:SS" ならそのまま返す。
-    /// それ以外の想定外の形式もそのまま返す(受け取り側は単に一致しないだけで、クラッシュはしない)。
-    private static func normalizedRevealTime(_ time: String) -> String {
-        time.split(separator: ":", omittingEmptySubsequences: false).count == 2 ? "\(time):00" : time
     }
 
     /// 指定したセッションディレクトリの開始時刻。sessions(refreshSessions() でキャッシュ済みの
@@ -3075,11 +3098,6 @@ final class AppModel {
         guard let directory = effectiveCodeImpactSessionDirectory else { return nil }
         return sessions.first(where: { $0.directory.path == directory })?.folder
     }
-
-    /// 質問応答パネルの見出しに出す、グループ対象の所属セッション数。グループ対象でなければ nil。
-    /// 対象の切り替え時(switchCodeImpactTarget)に確定して保持する。計算プロパティにすると、
-    /// 回答ストリーミング中の再描画のたびに全セッションの走査が走るため。
-    private(set) var codeImpactTargetGroupSessionCount: Int?
 
     /// 設定ウィンドウを開く先のページ。SettingsView 側が消費したら nil に戻す。
     var pendingSettingsPage: SettingsPage?
@@ -3157,11 +3175,23 @@ final class AppModel {
         refreshSessions()
     }
 
+    /// 名前変更・移動でディレクトリのパスが変わったセッションの、質問の会話を新しいパスへ引き継ぐ。
+    private func retargetCodeImpactSession(from old: SessionInfo, toID newID: String) {
+        guard let newPath = sessions.first(where: { $0.id == newID })?.directory.path,
+            newPath != old.directory.path
+        else { return }
+        let oldPath = old.directory.path
+        retargetCodeImpactKeys { $0 == oldPath ? newPath : $0 }
+    }
+
     /// セッション名を変更し、変更後の ID を返す(履歴の選択の維持に使う)。失敗時は nil。
     /// GUI の名前変更・自動題名付け(autoSummarize)の共通経路。
     func rename(_ session: SessionInfo, to name: String) -> String? {
         let newID = renameWithoutNotice(session, to: name)
-        if let newID { noteSessionIDChange(from: session.id, to: newID) }
+        if let newID {
+            retargetCodeImpactSession(from: session, toID: newID)
+            noteSessionIDChange(from: session.id, to: newID)
+        }
         return newID
     }
 
@@ -3195,7 +3225,10 @@ final class AppModel {
             return nil
         }
         let newID = mutateSession(session) { try SessionStore.move($0, toFolder: folder) }
-        if let newID { noteSessionIDChange(from: session.id, to: newID) }
+        if let newID {
+            retargetCodeImpactSession(from: session, toID: newID)
+            noteSessionIDChange(from: session.id, to: newID)
+        }
         return newID
     }
 
@@ -3234,6 +3267,15 @@ final class AppModel {
     @ObservationIgnored private var deletedSessionKeys: Set<String> = []
 
     private func markDeleted(_ session: SessionInfo) {
+        // 質問の対象が消えるセッションなら、ライブへ移す。空にしてから切り替えるのは、
+        // 切り替えが消えるセッションの会話を預け直してしまうのを避けるため。
+        if codeImpactTargetDirectory == session.directory.path {
+            codeImpactTurns = []
+            codeImpactQuestion = nil
+            switchCodeImpactTarget(to: .live)
+        }
+        codeImpactConversations[session.directory.path] = nil
+        codeImpactChatDrafts[session.directory.path] = nil
         deletedSessionKeys.insert(session.id)
         deletedSessionKeys.insert(session.directory.lastPathComponent)
     }
@@ -3409,6 +3451,20 @@ final class AppModel {
         if plannedFolder == folder {
             plannedFolder = newName
         }
+        // グループの中のセッションはパスが変わる(改名: 新しいフォルダ配下、削除: 未分類へ)。
+        let oldPrefix = SessionStore.sessionsDirectory.appendingPathComponent(folder, isDirectory: true).path + "/"
+        let newPrefix =
+            newName.map { SessionStore.sessionsDirectory.appendingPathComponent($0, isDirectory: true).path + "/" }
+            ?? SessionStore.sessionsDirectory.path + "/"
+        if newName == nil {
+            codeImpactConversations["group:\(folder)"] = nil
+            codeImpactChatDrafts["group:\(folder)"] = nil
+        }
+        retargetCodeImpactKeys { key in
+            if key == "group:\(folder)", let newName { return "group:\(newName)" }
+            if key.hasPrefix(oldPrefix) { return newPrefix + key.dropFirst(oldPrefix.count) }
+            return key
+        }
         // 質問パネルがこのグループを対象にしたまま開いていた場合の追従。
         if codeImpactTargetGroup == folder {
             if let newName {
@@ -3426,6 +3482,9 @@ final class AppModel {
                 // 同じリセット(会話ターン・resume 用セッション ID・分析状態のクリア)を通す。
                 // 直接代入すると、削除されたグループの Q&A 履歴がライブ対象の画面に残ってしまう。
                 switchCodeImpactTarget(to: .live)
+                // 切り替えが消えたグループの会話を預けてしまうので取り除く。
+                codeImpactConversations["group:\(folder)"] = nil
+                codeImpactChatDrafts["group:\(folder)"] = nil
             }
         }
     }

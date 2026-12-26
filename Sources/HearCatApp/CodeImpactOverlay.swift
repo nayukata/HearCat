@@ -9,92 +9,17 @@ import os
 private let codeImpactOverlayLogger = Logger(
     subsystem: SessionStore.bundleIdentifier, category: "code-impact-overlay")
 
-/// 会議中の作業を中断せずに結果を見られる、常に手前の非アクティブパネル。
-/// 通常ウィンドウを開かないため、ホットキーを押しても会議アプリからフォーカスを奪わない。
-///
-/// 見せ場「気配のように現れる」: パネルを表示する瞬間は、そこに居たかのように
-/// 少し下から浮き上がってフェードイン(200ms 前後)、閉じるときは逆再生。
-/// ぱっと出す・ぱっと消すのは主旨(そっと寄り添う)と噛み合わないためやらない。
-@MainActor
-final class CodeImpactOverlayController {
-    private let panel: NSPanel
-    private let motion = FloatingPanelMotion()
-    private var positioned = false
-    private let model: AppModel
-
-    init(model: AppModel) {
-        self.model = model
-        // 閉じるボタンを持たないのは FloatingPanel の方針どおり。このパネルでは特に、
-        // Cmd+W や × が NSPanel の close() を直接呼ぶと SwiftUI 側の onExitCommand →
-        // dismissCodeImpactOverlay を経由せず、codeImpactTask(claude/codex サブプロセス)が
-        // キャンセルされないまま裏で走り続ける。閉じる導線は、ヘッダー右上の × ボタンと
-        // onExitCommand(Esc)、フッターの ⌘W 相当のショートカットに集約する。
-        panel = FloatingPanel.make(
-            size: NSSize(width: 600, height: 720),
-            title: "HearCat",
-            content: CodeImpactOverlayView(model: model, motion: motion),
-            resizable: true)
-        motion.attach(to: panel)
-    }
-
-    func show() {
-        model.codeImpactPanelVisible = true
-        var repositioned = false
-        if !positioned || !isPanelOnVisibleScreen() {
-            positionNearTopRight()
-            positioned = true
-            repositioned = true
-        }
-        // 閉じアニメーション補間中の座標を定位置として覚えないため、再配置しておらず
-        // 閉じかけの場合は panel.frame.origin ではなく既知の restingOrigin を使う。
-        let target: NSPoint
-        if repositioned {
-            target = panel.frame.origin
-        } else if motion.isClosing {
-            target = motion.restingOrigin ?? panel.frame.origin
-        } else {
-            target = panel.frame.origin
-        }
-        // 質問パネルは開いた瞬間から入力欄に打てるよう makeKey: true で開く(理由は
-        // FloatingPanelMotion.open 参照)。
-        motion.open(target: target, makeKey: true)
-    }
-
-    func close() {
-        // 閉じ終わるまでは出ているものとして扱う(消えるアニメーション中に中身が先に消えないように)。
-        motion.close { [model] in model.codeImpactPanelVisible = false }
-    }
-
-    /// 現在のパネル位置が、マウスカーソルのある画面(なければメイン画面)の
-    /// visibleFrame と交差しているか。false ならパネルは画面外に居る。
-    private func isPanelOnVisibleScreen() -> Bool {
-        guard let visibleFrame = NSScreen.hcScreenWithMouse?.visibleFrame else { return false }
-        return visibleFrame.intersects(panel.frame)
-    }
-
-    /// このパネルはユーザーがホットキーで自分から呼ぶため、マウスのある画面に出す
-    /// (呼んだ瞬間の注意はカーソルの近くにある)。
-    private func positionNearTopRight() {
-        guard let screen = NSScreen.hcScreenWithMouse else { return }
-        panel.setFrameOrigin(
-            FloatingPanel.topRightOrigin(of: panel, in: screen, margin: 24))
-    }
-}
-
-/// パネル本体のビュー。チャット風の 3 段構成(ヘッダー / 結果(ターン履歴) / 入力欄+キーヒント)。
-/// 入力欄を最下部に置くことで、送信操作と会話の続きが同じ位置関係(下に打つ→下に積まれる)
-/// になるようにしている。キーヒント行(↩ 送信 / Esc 閉じる)は独立した段にせず入力欄と同じ段に
-/// 収め、間隔を詰めて「入力欄の説明」に見えるようにしている(keyHintRow 参照)。
-///
-/// 入力欄は常時表示するが、実際に受け付ける操作は状態に応じて変わる:
-/// - idle / requiresConsent / failed で送信 → 新規調査(consent が必要なら requiresConsent へ)
-/// - completed で送信 → 直前の結果を context にした追加質問
-/// - analyzing 中は入力欄を無効化(2 重リクエストの抑止)
-private struct CodeImpactOverlayView: View {
+struct CodeImpactAskPane: View {
     let model: AppModel
-    let motion: FloatingPanelMotion
-    @State private var input: String = ""
-    @FocusState private var inputFocused: Bool
+    let active: Bool
+    @State private var awayFromBottom = false
+    @State private var interruptedQuestion: String?
+    @State private var scrollRevision = 0
+    @State private var scrolling = false
+    @State private var followOwnSubmission = false
+    /// 入力欄(NSTextView)のフォーカス。どの SwiftUI ビューにも .focused で結ばないので @FocusState ではなく
+    /// 通常の状態で持つ(結ばない @FocusState は、通常のウィンドウで SwiftUI に false へ戻されうる)。
+    @State private var inputFocused: Bool = false
 
     /// Cmd+F のページ内検索バーを表示中か。履歴画面(SessionDetailView)と同じ流儀。
     @State private var searchBarVisible = false
@@ -106,10 +31,6 @@ private struct CodeImpactOverlayView: View {
     @State private var searchMatchTurnIDs: [UUID] = []
     /// searchMatchTurnIDs 内での現在位置。0件、または未検索なら nil。
     @State private var currentMatchOrdinal: Int?
-    /// パネルのウィンドウ参照。WindowAccessor で取得する(履歴画面の model.mainWindow に
-    /// 相当するが、このパネルは Scene 外の NSPanel で AppModel に等価なプロパティが無いため、
-    /// このビュー自身が保持する)。
-    @State private var panelWindow: NSWindow?
     /// Cmd+F・検索バー表示中の Cmd+G 系を拾う監視。この画面が表示されている間ずっと張る。
     @State private var searchKeyMonitor: Any?
     /// ヒットターンへの収束スクロールを実行中のタスク。新しいジャンプが割り込んだら
@@ -121,167 +42,52 @@ private struct CodeImpactOverlayView: View {
     /// 状態(idle 等)ではセットされない(その間は検索してもジャンプ先が無いだけ)。
     @State private var turnsScrollProxy: ScrollViewProxy?
 
+    private var inputText: Binding<String> {
+        Binding(get: { model.codeImpactChatDraft }, set: { model.codeImpactChatDraft = $0 })
+    }
+
+    private var clay: Bool { model.settings.isClay }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header
+            if !clay { Rectangle().fill(HCSkinColor.divider).frame(height: 1) }
+            if active { searchBar }
+            content
+                .padding(.top, 8)
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            if active {
+                if !clay { Rectangle().fill(HCSkinColor.divider).frame(height: 1) }
+                VStack(alignment: .leading, spacing: 6) {
+                    interruptedQuestionRow
+                    inputField
+                    keyHintRow
+                }
                 .padding(.horizontal, 24)
-                .padding(.top, 16)
-                .padding(.bottom, 12)
-            Rectangle().fill(HCColor.divider).frame(height: 1)
-            CodeImpactTabBar(model: model)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 10)
-            searchBar
-            // 左右の余白は content 側に一括で付けない。turnsScrollView(ScrollView)を
-            // 通る内容はスクロールバーがパネルの右端に付くよう ScrollView 自体を幅いっぱいに
-            // 広げ、余白は内側の LazyVStack に持たせる。ScrollView を通らない状態ビュー
-            // (idle / requiresConsent / failed)と turnsScrollView 内の資料フォルダ導線は、
-            // ここで外した分をそれぞれの側で付け直している(macOS の慣習でスクロールバーは
-            // ウィンドウ端に付き、余白はスクロール内容側に持たせるのが正しいため)。
-            // 3 つのタブは常に組み立てておき、選ばれていないものは隠す。切り替えのたびに作り直すと
-            // 質問タブのスクロール位置や進行中の表示が失われ、時刻チップから文字起こしタブへ
-            // 飛ぶ前にその行が存在しない状態にもなるため。
-            ZStack {
-                PanelTranscriptTab(
-                    model: model,
-                    active: model.codeImpactPanelVisible && model.codeImpactPanelTab == .transcript)
-                    .tabVisibility(model.codeImpactPanelTab == .transcript)
-                content
-                    .padding(.top, 4)
-                    .tabVisibility(model.codeImpactPanelTab == .ask)
-                PanelDecisionsTab(model: model)
-                    .tabVisibility(model.codeImpactPanelTab == .decisions)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
             }
-            .padding(.top, 4)
-            .padding(.bottom, 8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            Rectangle().fill(HCColor.divider).frame(height: 1)
-            VStack(alignment: .leading, spacing: 6) {
-                inputField
-                keyHintRow
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 12)
-            .padding(.bottom, 10)
         }
-        .frame(minWidth: 460, minHeight: 360)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(HCColor.panel)
-        .overlay(
-            HCRadius.shape(HCRadius.panel)
-                .stroke(HCColor.strokeLine, lineWidth: 1))
-        .clipShape(HCRadius.shape(HCRadius.panel))
-        .revealScale(trigger: motion.revealTick)
-        .background(WindowAccessor { window in panelWindow = window })
-        // 検索バー表示中は Esc を検索バーを閉じる操作として優先する(パネルは閉じない)。
-        .onExitCommand {
-            if searchBarVisible {
-                closeSearch()
+        .onChange(of: active, initial: true) {
+            if active {
+                inputFocused = true
+                installSearchKeyMonitor()
             } else {
-                model.dismissCodeImpactOverlay()
-            }
-        }
-        .onAppear {
-            inputFocused = true
-            installSearchKeyMonitor()
-        }
-        .onDisappear { removeSearchKeyMonitor() }
-        .onChange(of: searchQuery) { updateSearchMatches() }
-    }
-
-    // MARK: - ヘッダー
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(HCColor.surface)
-                    .frame(width: 18, height: 18)
-                Circle()
-                    .stroke(HCColor.accentStroke, lineWidth: 1)
-                    .frame(width: 18, height: 18)
-                Text("?")
-                    .font(HCFont.style(.caption1, weight: .semibold))
-                    .foregroundStyle(HCColor.accentText)
-            }
-            HStack(spacing: 6) {
-                Text("HearCat")
-                    .font(HCFont.style(.subheadline, weight: .semibold))
-                    .foregroundStyle(HCColor.textPrimary)
-                targetLabel
-            }
-            CodeImpactLiveIndicator(model: model)
-                .padding(.leading, 4)
-            Spacer()
-            Button {
-                model.showHistory(selecting: historySelectionTarget)
-            } label: {
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(HCFont.style(.callout, weight: .semibold))
-                    .frame(width: 22, height: 22)
-                    .foregroundStyle(HCColor.textDim)
-            }
-            .buttonStyle(.plain)
-            .pointingHandOnHover()
-            .focusEffectDisabled()
-            .help("履歴を開く")
-            Button {
                 closeSearch()
-                model.dismissCodeImpactOverlay()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(HCFont.style(.callout, weight: .semibold))
-                    .frame(width: 22, height: 22)
-                    .foregroundStyle(HCColor.textDim)
+                inputFocused = false
+                removeSearchKeyMonitor()
             }
-            .buttonStyle(.plain)
-            .pointingHandOnHover()
-            // パネルを開いた直後にフォーカスがここへ乗ってリングが描かれる。閉じる操作は
-            // Esc とクリックで足りるため、リングは出さない。
-            .focusEffectDisabled()
-            .help("閉じる (Esc)")
         }
-    }
-
-    /// グループ対象・過去セッション対象かをアイコンで区別する。ライブ対象では何も表示せず、
-    /// 進行中の会議との取り違えを防ぐ。
-    @ViewBuilder
-    private var targetLabel: some View {
-        if let (icon, text) = targetLabelContent {
-            HStack(spacing: 3) {
-                Text("·")
-                Image(systemName: icon)
-                Text(text)
-            }
-            .font(HCFont.style(.caption1, weight: .semibold))
-            .foregroundStyle(HCColor.accentText)
-            .lineLimit(1)
+        .onDisappear {
+            searchScrollTask?.cancel()
+            removeSearchKeyMonitor()
         }
-    }
-
-    /// targetLabel に出すアイコンと文字列。ライブ対象では nil(何も表示しない)。
-    private var targetLabelContent: (icon: String, text: String)? {
-        if let group = model.codeImpactTargetGroup {
-            let count = model.codeImpactTargetGroupSessionCount ?? 0
-            return ("folder", "\(group) · 全 \(count) 回")
+        .onChange(of: searchQuery) { updateSearchMatches() }
+        .onChange(of: model.codeImpactTurns.map(\.id)) {
+            if searchBarVisible { updateSearchMatches() }
         }
-        if let name = model.codeImpactTargetSessionName {
-            guard let startDate = model.codeImpactTargetSessionStartDate else { return ("doc.text", name) }
-            return ("doc.text", "\(name) · \(HCDate.body.string(from: startDate))")
-        }
-        return nil
-    }
-
-    private var historySelectionTarget: String? {
-        if let group = model.codeImpactTargetGroup {
-            return MainWindow.groupSelectionTag(group)
-        }
-        if let targetDirectory = model.codeImpactTargetDirectory,
-            let session = model.sessions.first(where: { $0.directory.path == targetDirectory })
-        {
-            return session.id
-        }
-        return nil
+        .onChange(of: model.codeImpactInputFocusRequest) { inputFocused = true }
     }
 
     // MARK: - 検索
@@ -294,7 +100,7 @@ private struct CodeImpactOverlayView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
-                        .foregroundStyle(HCColor.textDim)
+                        .foregroundStyle(HCSkinColor.textDim)
                     TextField("質問と回答を検索", text: $searchQuery)
                         .textFieldStyle(.plain)
                         .focused($searchFieldFocused)
@@ -304,7 +110,7 @@ private struct CodeImpactOverlayView: View {
                         }
                     Text(searchMatchCountLabel)
                         .font(HCFont.caption)
-                        .foregroundStyle(HCColor.textDim)
+                        .foregroundStyle(HCSkinColor.textDim)
                         .fixedSize()
                     Button {
                         jumpToMatch(direction: -1)
@@ -329,10 +135,9 @@ private struct CodeImpactOverlayView: View {
                 }
                 .buttonStyle(.plain)
                 .controlSize(.small)
-                .foregroundStyle(HCColor.textDim)
-                .padding(.horizontal, 24)
-                .padding(.vertical, 8)
-                Rectangle().fill(HCColor.divider).frame(height: 1)
+                .foregroundStyle(HCSkinColor.textDim)
+                .skinSearchBarChrome(standardHorizontal: 24)
+                if !clay { Rectangle().fill(HCSkinColor.divider).frame(height: 1) }
             }
         }
     }
@@ -351,6 +156,7 @@ private struct CodeImpactOverlayView: View {
     }
 
     private func openSearch() {
+        inputFocused = false
         searchBarVisible = true
         searchFieldFocused = true
     }
@@ -458,7 +264,7 @@ private struct CodeImpactOverlayView: View {
             let lowercasedCharacters = event.charactersIgnoringModifiers?.lowercased()
             let eventWindowID = event.window.map(ObjectIdentifier.init)
             let consumed = MainActor.assumeIsolated {
-                handlePanelKeyDown(
+                handleChatSearchKeyDown(
                     flags: flags, lowercasedCharacters: lowercasedCharacters,
                     eventWindowID: eventWindowID)
             }
@@ -473,28 +279,23 @@ private struct CodeImpactOverlayView: View {
         searchKeyMonitor = nil
     }
 
-    /// 消費したら true を返す(履歴画面の handleSearchKeyDown と同じ規約)。Esc はパネル全体の
-    /// onExitCommand に一元化しているためここでは扱わない。Enter/Shift+Enter は検索欄の
-    /// onSubmit に委ねる。Cmd+F・Cmd+G は、質問入力欄(NSTextView ベースの
-    /// MultilineInputField)で入力中でも奪ってよい。このパネル内には競合する別の検索欄が
-    /// 無いため、履歴画面(SessionDetailView)のような「他のテキスト編集欄では奪わない」
-    /// ガードは不要と判断した。
-    private func handlePanelKeyDown(
+    private func handleChatSearchKeyDown(
         flags: NSEvent.ModifierFlags, lowercasedCharacters: String?,
         eventWindowID: ObjectIdentifier?
     ) -> Bool {
-        guard let ownWindow = panelWindow, eventWindowID == ObjectIdentifier(ownWindow) else {
+        guard let ownWindow = model.mainWindow, eventWindowID == ObjectIdentifier(ownWindow) else {
             return false
         }
-        if flags == .command, let characters = lowercasedCharacters,
-            let number = Int(characters), (1...3).contains(number)
-        {
-            model.codeImpactPanelTab = CodeImpactPanelTab.allCases[number - 1]
+        if let editor = ownWindow.firstResponder as? NSTextView {
+            if editor.hasMarkedText() { return false }
+            if !searchFieldFocused && !(editor is IBeamTextView) { return false }
+        }
+        if searchBarVisible, lowercasedCharacters == "\u{1b}" {
+            closeSearch()
+            inputFocused = true
             return true
         }
         if flags == .command, lowercasedCharacters == "f" {
-            // 検索の対象は質問と回答なので、他のタブにいるときは質問タブへ移ってから開く。
-            model.codeImpactPanelTab = .ask
             openSearch()
             return true
         }
@@ -512,80 +313,120 @@ private struct CodeImpactOverlayView: View {
 
     // MARK: - 入力欄
 
+    private var analyzing: Bool {
+        if case .analyzing = model.codeImpactAnalysisState { return true }
+        return false
+    }
+
+    private var waitingForConsent: Bool {
+        if case .requiresConsent = model.codeImpactAnalysisState { return true }
+        return false
+    }
+
+    private var submission: ChatSubmission? {
+        ChatSubmission(
+            state: model.codeImpactAnalysisState, draft: inputText.wrappedValue,
+            choice: model.codeImpactPendingChoiceAnswer)
+    }
+
+    @ViewBuilder
+    private var interruptedQuestionRow: some View {
+        if let interruptedQuestion, interruptedQuestion == model.codeImpactQuestion, !analyzing {
+            HStack(spacing: 8) {
+                Text("中断した質問").foregroundStyle(HCSkinColor.textDim)
+                Text(interruptedQuestion).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 0)
+                CopyButton { interruptedQuestion }
+                Button {
+                    self.interruptedQuestion = nil
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("閉じる")
+            }
+            .font(HCFont.caption)
+        }
+    }
+
     private var inputField: some View {
-        HStack(spacing: 10) {
-            Text("›")
-                .font(HCFont.body)
-                .foregroundStyle(HCColor.placeholderText)
-            // SwiftUI の TextField(axis: .vertical) + onKeyPress(.return) で組んだ初版は、
-            // 日本語 IME の変換中に Return を押すと変換確定より先に onKeyPress が発火し、
-            // 入力欄が空扱いのまま送信されてしまう実害があった。onKeyPress に「変換中かどうか」
-            // (marked text の有無)を判定する API が無く、SwiftUI 側では原理的に直せないため、
-            // NSTextView ベースの MultilineInputField に置き換えている(詳細はその定義を参照)。
+        HStack(alignment: .bottom, spacing: 10) {
             MultilineInputField(
-                text: $input, placeholder: inputPlaceholder, isEnabled: canAcceptInput,
+                text: inputText, placeholder: inputPlaceholder,
                 isFocused: $inputFocused, onSubmit: submit
             )
             .frame(maxWidth: .infinity, alignment: .leading)
-            .opacity(canAcceptInput ? 1 : 0.35)
-            Spacer()
-            keyCap("↩")
-                .opacity(canAcceptInput ? 1 : 0.35)
+            .padding(.vertical, 6)
+            .pointerStyle(.horizontalText)
+            if analyzing {
+                Button(action: stopAnswer) {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 28))
+                        .frame(width: 32, height: 32)
+                }
+                .help("回答を停止")
+                .accessibilityLabel("回答を停止")
+            } else {
+                Button(action: submit) {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 28))
+                        .frame(width: 32, height: 32)
+                }
+                .disabled(submission == nil)
+                .opacity(submission == nil ? 0.35 : 1)
+                .help("送信（Return）")
+                .accessibilityLabel("送信")
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            HCRadius.shape(HCRadius.control)
-                .fill(HCColor.surface))
-        .overlay(
-            HCRadius.shape(HCRadius.control)
-                .stroke(inputFocused ? HCColor.accentStroke : HCColor.strokeLine,
-                        lineWidth: inputFocused ? 1.2 : 1))
+        .onChange(of: analyzing) { if analyzing { interruptedQuestion = nil } }
+        .onChange(of: model.codeImpactQuestion) { interruptedQuestion = nil }
+        .buttonStyle(.plain)
+        .foregroundStyle(HCSkinColor.accentText)
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .padding(.vertical, 8)
+        .skinInput(
+            standardFill: HCColor.surface,
+            standardStroke: inputFocused ? HCColor.accentStroke : HCColor.strokeLine,
+            standardLineWidth: inputFocused ? 1.2 : 1, focused: inputFocused)
     }
 
     private var inputPlaceholder: String {
         switch model.codeImpactAnalysisState {
         case .completed:
-            return "追加質問をここに入力して ↩ で送信"
-        case .analyzing:
-            return "調査中…"
+            return model.codeImpactPendingChoiceAnswer == nil ? "続けて質問する" : "選んだ回答を送信"
+        case .analyzing, .requiresConsent:
+            return "次の質問を下書き"
         default:
-            return "聞きたいこと (空のまま ↩ で直近の会話を調査)"
+            return "質問や相談を入力"
         }
     }
 
-    private var canAcceptInput: Bool {
-        if case .analyzing = model.codeImpactAnalysisState { return false }
-        return true
+    private func stopAnswer() {
+        guard analyzing || waitingForConsent else { return }
+        if inputText.wrappedValue.isEmpty && !composing {
+            inputText.wrappedValue = model.codeImpactQuestion ?? ""
+        } else {
+            interruptedQuestion = model.codeImpactQuestion
+        }
+        model.cancelCodeImpactAnalysis()
+        inputFocused = true
+    }
+
+    private var composing: Bool {
+        (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true
     }
 
     private func submit() {
-        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 入力欄が空でも、選択肢(ChoicesView)を選択済みならその回答を送る。ChoicesView 側の
-        // 「送信」ボタンと同じ送信先(requestFollowUpCodeImpact)を経由するため、二重送信は
-        // 向こうと同じく .completed ガードで防がれる。この分岐は元の switch より前に置き、
-        // 選択が無い(pending が nil)場合は switch 側の従来どおりの分岐に委ねる。
-        if case .completed = model.codeImpactAnalysisState, trimmed.isEmpty,
-            let pending = model.codeImpactPendingChoiceAnswer
-        {
-            model.codeImpactPanelTab = .ask
-            model.requestFollowUpCodeImpact(question: pending)
-            return
+        guard !composing, let submission else { return }
+        switch submission {
+        case .question(let text): model.requestCodeImpactAnalysis(question: text)
+        case .followUp(let text):
+            model.requestFollowUpCodeImpact(question: text)
+            followOwnSubmission = analyzing
         }
-        switch model.codeImpactAnalysisState {
-        case .completed where !trimmed.isEmpty:
-            model.codeImpactPanelTab = .ask
-            model.requestFollowUpCodeImpact(question: trimmed)
-            input = ""
-        case .analyzing:
-            break
-        default:
-            model.codeImpactPanelTab = .ask
-            // 初回調査。空文字と nil は消費側(requestCodeImpactAnalysis)で同じ扱いなので、
-            // 空なら nil を渡してデフォルトの調査プロンプトで走らせる。
-            model.requestCodeImpactAnalysis(question: trimmed.isEmpty ? nil : trimmed)
-            input = ""
-        }
+        inputText.wrappedValue = ""
+        inputFocused = true
     }
 
     // MARK: - 結果(state 別)
@@ -617,99 +458,86 @@ private struct CodeImpactOverlayView: View {
     // content から外した左右余白(24pt)をここで付け直す。
 
     private var idlePlaceholder: some View {
-        messageBlock(
-            icon: "sparkle.magnifyingglass",
-            title: "会話の内容について AI に質問できます",
-            detail: "下の欄に聞きたいことを打つか、空のまま ↩ で直近の会話を調査します。")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("何を聞きたいですか？")
+                    .font(HCFont.title3)
+                    .foregroundStyle(HCSkinColor.textPrimary)
+                ForEach(["この会話の要点は？", "出てきた用語をやさしく説明して", "別のアイデアを3つ考えて", "会議の内容を共有する短いメールを書いて"], id: \.self) { prompt in
+                    Button {
+                        guard !composing, inputText.wrappedValue.isEmpty else { return }
+                        inputText.wrappedValue = prompt
+                        inputFocused = true
+                    } label: {
+                        HStack {
+                            Text(prompt)
+                            Spacer()
+                            Image(systemName: "arrow.up.left")
+                        }
+                        .font(HCFont.body)
+                        .padding(12)
+                        .skinSurface(standardRadius: HCRadius.control)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!inputText.wrappedValue.isEmpty)
+                    .help("入力欄に入れる")
+                }
+                Button("直近の会話を調査") {
+                    guard !composing, case .idle = model.codeImpactAnalysisState else { return }
+                    model.requestCodeImpactAnalysis()
+                }
+                .buttonStyle(.hcSecondary)
+            }
+            .frame(maxWidth: 520, alignment: .leading)
+            .frame(maxWidth: .infinity)
             .padding(.horizontal, 24)
+            .padding(.vertical, 12)
+        }
     }
 
     private func consentView(cli: AgentCLI) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            messageBlock(
-                icon: "lock.shield",
-                title: "初回のみ確認が必要です",
-                detail: "文字起こしと、紐付けた資料フォルダがあればその中身を \(cli.displayName) が読み取ります。コードは変更しません。")
-            Spacer(minLength: 0)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    questionBubble(for: model.codeImpactQuestion)
+                    messageBlock(
+                        icon: "lock.shield",
+                        title: "初回のみ確認が必要です",
+                        detail: "文字起こしと、紐付けた資料フォルダがあればその中身を \(cli.displayName) が読み取ります。コードは変更しません。")
+                }
+            }
             HStack {
                 Spacer()
-                quietButton("閉じる") {
-                    closeSearch()
-                    model.dismissCodeImpactOverlay()
-                }
+                quietButton("キャンセル") { stopAnswer() }
                 Button("同意して調べる") { model.confirmCodeImpactAnalysis(using: cli) }
+                    .clayPrimaryButton()
                     .buttonStyle(.hcPrimary)
             }
         }
         .padding(.horizontal, 24)
     }
 
-    /// 進行中ターンの本文位置に出す進捗行(3 点ドットのアニメーション + 状況テキスト + 中止ボタン)。
-    /// claude・codex とも同じ partialText を経由してストリーミングで本文が届くため、
-    /// 届くまでの間はこの行が本文の代わりになり、届き始めてからはこの行を残したまま
-    /// 下に本文を続ける(turnView 参照)。codex は claude の文字単位のデルタと違い、
-    /// codex CLI 自体は 1 メッセージをまとめて返すが、AgentCodexImpactStream 内の
-    /// TypewriterEmitter がそれを一定のペースに分け直して partialText へ流し込むため、
-    /// 見た目の届き方(少しずつ本文が伸びていく感じ)は claude と揃っている。
-    /// model.codeImpactActivity(ツール利用の進捗、例「Read: AppModel.swift」「実行: ...」)が
-    /// 届いている間はドットの右に小さく添える。届いていない間はドットだけを出す(固定文言は出さない)。
+    @ViewBuilder
     private func progressRow(thinking: Bool) -> some View {
-        // 行頭は質問バブルの内側パディング(12)と同じだけ下げる。ドットが左端に
-        // 張り付くと吹き出しや本文の字面と揃わず浮いて見えるため。
-        HStack(spacing: 8) {
-            if thinking {
-                ThinkingDots()
-            }
-            if let activity = model.codeImpactActivity {
-                Text(activity)
+        if thinking || model.codeImpactActivity != nil {
+            HStack(spacing: 8) {
+                if thinking { ThinkingDots() }
+                Text(model.codeImpactActivity ?? "回答を準備中…")
                     .font(HCFont.caption)
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(HCSkinColor.textDim)
                     .lineLimit(1)
             }
-            Spacer()
-            cancelButton()
+            .padding(.leading, 12)
         }
-        .padding(.leading, 12)
     }
 
-    /// 「キャンセル」ボタン。progressRow(調査中の進捗行)から使う共通の見た目。
-    /// 枠を持たないプレーンテキストの控えめな見た目にする(進捗行の主役は左のドットと
-    /// 状況テキストで、これはあくまで補助操作のため)。押せることはホバーの指カーソル
-    /// (pointingHandOnHover)で伝える。
-    private func cancelButton() -> some View {
-        Button("キャンセル") { model.cancelCodeImpactAnalysis() }
-            .buttonStyle(.plain)
-            .font(HCFont.caption)
-            .padding(.horizontal, 4)
-            .padding(.vertical, 2)
-            .foregroundStyle(HCColor.textDim)
-            .pointingHandOnHover()
-    }
-
-    /// analyzing(進行中)と completed(完了)が共通で使う、ターン履歴込みのスクロール領域。
-    /// content 領域の全体がこのビューになる(以前は completed 側だけ資料フォルダ導線を
-    /// 足す completedView を別に挟んでいたが、下記のとおり 1 つのビューに統合した)。
-    /// state が .analyzing の間は、確定済みターン列(すべて過去扱い)の下に、進行中の質問と
-    /// model.codeImpactPartialText を1ターンぶん追加で描く(turnView がその中に進捗行を
-    /// 差し込む)。cli はステータス行の表示名に使う。
-    /// 最後のターン以外は .opacity(0.75) + ターン間の区切り線を入れて「過去」と分かるようにする。
-    ///
-    /// このビューは content の switch 側で `.analyzing(let cli), .completed(let cli):` と
-    /// 1 ケースにまとめて呼ばれる(content 参照)。analyzing ⇄ completed の遷移では
-    /// ScrollView 自身が作り直されない(同じ switch ケースのため SwiftUI が同一の
-    /// ビュー階層とみなす)ので、ストリーミング完了の瞬間にスクロール位置が飛ばない。
-    /// streaming かどうか・資料フォルダ導線を出すかは、ここで model.codeImpactAnalysisState を
-    /// 読み直して値レベルで分岐する。
     private func turnsScrollView(cli: AgentCLI) -> some View {
         // 会議切替で codeImpactTurns がリセットされた分の古いパース結果を捨てる
         // (AppModel 側からキャッシュへ直接触れないため、生きている id 集合との
         // 突き合わせでここから間引く)。
         CodeImpactSectionsCache.shared.prune(keeping: Set(model.codeImpactTurns.map(\.id)))
 
-        let streaming: Bool = {
-            if case .analyzing = model.codeImpactAnalysisState { return true }
-            return false
-        }()
+        let streaming = analyzing
         // 資料フォルダ未紐付けのまま文字起こしだけで答えた回にだけ、そのまま資料と照合
         // したい場合の導線を出す。completed(結果が出揃った状態)のときだけで、
         // analyzing 中や資料フォルダ紐付け済みでは出さない。
@@ -726,7 +554,7 @@ private struct CodeImpactOverlayView: View {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(model.codeImpactTurns.enumerated()), id: \.element.id) { index, turn in
                             if index > 0 {
-                                Rectangle().fill(HCColor.divider).frame(height: 1)
+                                Rectangle().fill(HCSkinColor.divider).frame(height: 1)
                                     .padding(.vertical, 12)
                             }
                             let isLatest = !streaming && index == model.codeImpactTurns.count - 1
@@ -737,15 +565,15 @@ private struct CodeImpactOverlayView: View {
                                 turnIndex: index, turnID: turn.id, question: turn.question,
                                 result: turn.result, isLatest: isLatest, cli: turn.cli,
                                 groupMeetings: turn.groupMeetings)
-                                .opacity(isLatest ? 1 : 0.75)
                                 .modifier(
                                     CodeImpactSearchMatchHighlight(
                                         isCurrentMatch: turn.id == currentSearchMatchTurnID))
+                                .environment(\.revealChatTableRows, turn.id == currentSearchMatchTurnID)
                                 .id(turn.id)
                         }
                         if streaming {
                             if !model.codeImpactTurns.isEmpty {
-                                Rectangle().fill(HCColor.divider).frame(height: 1)
+                                Rectangle().fill(HCSkinColor.divider).frame(height: 1)
                                     .padding(.vertical, 12)
                             }
                             turnView(
@@ -760,7 +588,7 @@ private struct CodeImpactOverlayView: View {
                         // 切り替わらないように。履歴が無い初回失敗だけ failedView が出る)。
                         if let turnError = model.codeImpactTurnError {
                             if !model.codeImpactTurns.isEmpty {
-                                Rectangle().fill(HCColor.divider).frame(height: 1)
+                                Rectangle().fill(HCSkinColor.divider).frame(height: 1)
                                     .padding(.vertical, 12)
                             }
                             questionBubble(for: model.codeImpactQuestion)
@@ -776,55 +604,55 @@ private struct CodeImpactOverlayView: View {
                 // analyzing ⇄ completed の間ビュー階層が保たれる(コメント上部参照)ため、
                 // 一度控えれば以後の遷移でも同じ proxy を使い続けられる。
                 .onAppear { turnsScrollProxy = proxy }
-                // 下端張り付きは OS 標準の機構に任せる: 下端にいる間は内容が伸びても
-                // 自動で追従し、ユーザーが上へスクロールしたら追従せず、下端へ戻すと再開する。
-                // 初期位置も下端(チャット標準)になる。自前のフラグ + scrollTo の追従機構は
-                // 「本文が伸びた瞬間を操作と誤認して追従が切れる」等の競合を 2 度直しても
-                // 塞ぎきれなかったため撤去した。
                 .defaultScrollAnchor(.bottom)
-                // ウィンドウのリサイズで表示領域の高さが変わると、一瞬「下端ではない」
-                // 状態になって defaultScrollAnchor(.bottom) の張り付きが外れる。
-                // ストリーミング中に限り、リサイズを検知したら下端へ張り付け直す
-                // (常時監視の自前追従を復活させるわけではなく、リサイズ時の再ピンだけ)。
-                .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                    geometry.containerSize.height
-                } action: { oldHeight, newHeight in
-                    guard streaming, oldHeight != newHeight else { return }
-                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                .defaultScrollAnchor(.top, for: .alignment)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentSize.height - geometry.visibleRect.maxY > 44
+                } action: { _, away in
+                    awayFromBottom = away
                 }
-                .onChange(of: streaming) { _, isStreaming in
-                    // 検索バー表示中は、検索ジャンプ直後にこの明示的な複数回 scrollTo で
-                    // 下端へ引き戻されないよう抑制する(追従処理自体は変更しない、入り口の
-                    // 1 行だけの最小の抑制)。ただし defaultScrollAnchor(.bottom) 自体の
-                    // OS 標準の自動追従までは抑制できないため、検索直後にたまたま下端付近に
-                    // いた場合の引き戻りは既知の制約として残る。
-                    guard !searchBarVisible else { return }
-                    if isStreaming {
-                        // 新しい質問が始まった瞬間(completed/idle 等 → analyzing)は、直前の
-                        // スクロール位置に関わらず下端へ戻す(送信した自分の質問と直後の
-                        // 進捗行がすぐ見えるように。チャットで送信すると最新へスクロール
-                        // する挙動と同じ)。1 回きりだと遅延リストの推定で下端に届かず、
-                        // defaultScrollAnchor(.bottom) の張り付きが再係合しないことがある
-                        // (リサイズ後の送信で実害)ため、こちらも数回寄せて収束させる。
-                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                        Task {
-                            for delay in [150, 300] {
-                                try? await Task.sleep(for: .milliseconds(delay))
-                                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                            }
+                .onScrollPhaseChange { _, phase in
+                    scrolling = phase == .interacting || phase == .tracking || phase == .decelerating
+                    if scrolling { scrollRevision += 1 }
+                }
+                .onChange(of: searchBarVisible) { scrollRevision += 1 }
+                .onChange(of: streaming) { _, started in
+                    let sentHere = started && followOwnSubmission
+                    followOwnSubmission = false
+                    guard !searchBarVisible, !scrolling, sentHere || !awayFromBottom else { return }
+                    scrollRevision += 1
+                    let revision = scrollRevision
+                    proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                    // LazyVStack の高さが確定するまで補正する。読み返しを始めたら打ち切る。
+                    Task { @MainActor in
+                        for delay in [150, 300] {
+                            do { try await Task.sleep(for: .milliseconds(delay)) }
+                            catch { return }
+                            guard scrollRevision == revision, !searchBarVisible else { return }
+                            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
                         }
-                    } else {
-                        // 完了の瞬間はスピナー→選択肢 UI の置き換えと資料フォルダ導線の
-                        // 出現(スクロール領域が縮む)でレイアウトが組み直り、下端からズレて
-                        // 送信ボタンが欠けたり位置が戻って見えたりする。確定を待ちながら
-                        // 数回下端へ寄せ、最終結果とアクションを必ず見せる。
-                        proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                        Task {
-                            for delay in [150, 300] {
-                                try? await Task.sleep(for: .milliseconds(delay))
-                                proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
-                            }
+                    }
+                }
+                .onDisappear {
+                    scrolling = false
+                    followOwnSubmission = false
+                    scrollRevision += 1
+                }
+                .overlay(alignment: .bottom) {
+                    if awayFromBottom {
+                        Button {
+                            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(width: 34, height: 34)
+                                .background(.regularMaterial, in: Circle())
+                                .overlay(Circle().stroke(HCSkinColor.strokeLine))
                         }
+                        .buttonStyle(.plain)
+                        .help("最新の回答へ")
+                        .accessibilityLabel("最新の回答へ")
+                        .padding(.bottom, 8)
                     }
                 }
             }
@@ -840,7 +668,7 @@ private struct CodeImpactOverlayView: View {
                     } label: {
                         Text("資料フォルダを紐付けると、コードや資料とも照合できます")
                             .font(HCFont.caption)
-                            .foregroundStyle(HCColor.accentText)
+                            .foregroundStyle(HCSkinColor.accentText)
                     }
                     .buttonStyle(.plain)
                     .pointingHandOnHover()
@@ -963,30 +791,15 @@ private struct CodeImpactOverlayView: View {
         return QuestionBubbleRow(text: text)
     }
 
-    /// 確定ターンの結果本文の直上に出す情報行(AI 種別・回答種別 + コピーボタン)。
-    /// 文言は、質問の有無と資料フォルダの有無で決まる:
-    /// - 質問なし(ダイジェスト): 資料の有無に関わらず「直近の文字起こしを調査」
-    /// - 質問あり + 資料フォルダあり: 「質問への回答」
-    /// - 質問あり + 資料フォルダなし: 「文字起こしから回答」(コード・資料は見ていないと伝える)
-    /// 情報表示であって押せる要素ではないため、色はニュートラル(textDim)にする。
-    /// 過去ターンにも同じ構成を出し(情報粒度を揃える)、コピーボタンも各ターンの result を渡す。
     private func statusBadgeRow(
         cli: AgentCLI, hasQuestion: Bool, result: String
     ) -> some View {
-        let hasReferenceFolder = model.codeImpactActiveReferenceFolder != nil
-        let statusText: String
-        if !hasQuestion {
-            statusText = "\(cli.displayName) · 直近の文字起こしを調査"
-        } else if hasReferenceFolder {
-            statusText = "\(cli.displayName) · 質問への回答"
-        } else {
-            statusText = "\(cli.displayName) · 文字起こしから回答"
-        }
+        let statusText = hasQuestion ? cli.displayName : "\(cli.displayName) · 直近の文字起こしを調査"
         return HStack(spacing: 8) {
-            Circle().fill(HCColor.textDim).frame(width: 6, height: 6)
+            Circle().fill(HCSkinColor.textDim).frame(width: 6, height: 6)
             Text(statusText)
                 .font(HCFont.style(.caption1, weight: .semibold))
-                .foregroundStyle(HCColor.textDim)
+                .foregroundStyle(HCSkinColor.textDim)
             Spacer()
             CopyButton { result }
         }
@@ -999,14 +812,14 @@ private struct CodeImpactOverlayView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
                 .font(HCFont.style(.caption1, weight: .semibold))
-                .foregroundStyle(HCColor.accentText)
+                .foregroundStyle(HCSkinColor.accentText)
             VStack(alignment: .leading, spacing: 2) {
                 Text("調査できませんでした")
                     .font(HCFont.style(.caption1, weight: .semibold))
-                    .foregroundStyle(HCColor.textPrimary)
+                    .foregroundStyle(HCSkinColor.textPrimary)
                 Text(error)
                     .font(HCFont.caption)
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(HCSkinColor.textDim)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
@@ -1015,17 +828,15 @@ private struct CodeImpactOverlayView: View {
                 .font(HCFont.caption)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 5)
-                .foregroundStyle(HCColor.accentText)
+                .foregroundStyle(HCSkinColor.accentText)
                 .overlay(
                     HCRadius.shape(HCRadius.chip)
-                        .stroke(HCColor.accentStroke, lineWidth: 1))
+                        .stroke(HCSkinColor.accentStroke, lineWidth: 1))
                 .pointingHandOnHover()
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            HCRadius.shape(HCRadius.control)
-                .fill(HCColor.surface))
+        .skinSurface(standardRadius: HCRadius.control)
         .padding(.top, 8)
     }
 
@@ -1043,24 +854,29 @@ private struct CodeImpactOverlayView: View {
     private func failedView(error: String) -> some View {
         let question = model.codeImpactQuestion
         return VStack(alignment: .leading, spacing: 16) {
-            messageBlock(icon: "exclamationmark.triangle", title: "調査できませんでした", detail: error)
-            Spacer(minLength: 0)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let question { questionBubble(for: question) }
+                    messageBlock(icon: "exclamationmark.triangle", title: "調査できませんでした", detail: error)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             HStack {
                 Spacer()
                 Button("再試行") { model.requestCodeImpactAnalysis(question: question) }
+                    .clayPrimaryButton()
                     .buttonStyle(.hcPrimary)
             }
         }
         .padding(.horizontal, 24)
     }
 
-    /// 塗り無しのプレーンなボタン。consentView の閉じるで使う。
     private func quietButton(_ label: String, action: @escaping () -> Void) -> some View {
         Button(label, action: action)
             .buttonStyle(.plain)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .foregroundStyle(HCColor.textBody)
+            .foregroundStyle(HCSkinColor.textBody)
             .pointingHandOnHover()
     }
 
@@ -1068,15 +884,15 @@ private struct CodeImpactOverlayView: View {
         HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon)
                 .font(HCFont.title3)
-                .foregroundStyle(HCColor.accentText)
+                .foregroundStyle(HCSkinColor.accentText)
                 .frame(width: 28)
             VStack(alignment: .leading, spacing: 6) {
                 Text(title)
                     .font(HCFont.style(.subheadline, weight: .semibold))
-                    .foregroundStyle(HCColor.textPrimary)
+                    .foregroundStyle(HCSkinColor.textPrimary)
                 Text(detail)
                     .font(HCFont.callout)
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(HCSkinColor.textDim)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1084,38 +900,35 @@ private struct CodeImpactOverlayView: View {
 
     // MARK: - キーヒント(入力欄の直下、入力欄と同じ段)
 
-    /// macOS のダイアログ作法(キャンセル系を左、主アクションを右端)に合わせ、
-    /// 「Esc 閉じる」を先に、主アクションの「↩ 送信」を最後に置く。
-    /// 右端には現在のエンジン・モデルを常時表示する(以前は回答ごとに statusBadgeRow で
-    /// 出していたが、「毎回表示されるのは邪魔」「質問前にどの AI で答えるか分からない」
-    /// という指摘で、送信前から見えるこの行へ集約した)。
     private var keyHintRow: some View {
         HStack(spacing: 6) {
-            keyCap("Esc")
-            Text("閉じる")
-                .font(HCFont.caption)
-                .foregroundStyle(HCColor.textDim)
-                .padding(.trailing, 10)
-            keyCap("↩")
-            Text("送信")
-                .font(HCFont.caption)
-                .foregroundStyle(HCColor.textDim)
-                .padding(.trailing, 10)
-            keyCap("⌘1〜3")
-            Text("タブ")
-                .font(HCFont.caption)
-                .foregroundStyle(HCColor.textDim)
-            Spacer(minLength: 10)
+            ViewThatFits(in: .horizontal) {
+                sendHints.fixedSize()
+                Color.clear.frame(width: 0, height: 1)
+            }
+            .font(HCFont.caption)
+            .foregroundStyle(HCSkinColor.textDim)
+            Spacer(minLength: 4)
             engineSwitchMenu
         }
-        .frame(maxWidth: .infinity)
+    }
+
+    private var sendHints: some View {
+        HStack(spacing: 6) {
+            if !analyzing && !waitingForConsent {
+                keyCap("↩")
+                Text("送信")
+            }
+            keyCap("⇧↩")
+            Text("改行")
+        }
     }
 
     /// 現在のエンジン・モデル表示を兼ねた切替メニュー。クリックすると、エンジンを親項目
     /// (未検出は disabled)、モデルを子項目にした NSMenu(SwiftUI Menu は macOS では NSMenu で
     /// 描画される)が開く。設定を書き換えるだけで、その場では分析を再実行しない。
     private var engineSwitchMenu: some View {
-        let busy = !canAcceptInput
+        let busy = analyzing || waitingForConsent
         return Menu {
             ForEach(AgentCLI.allCases, id: \.self) { cli in
                 engineSubmenu(for: cli)
@@ -1123,12 +936,13 @@ private struct CodeImpactOverlayView: View {
         } label: {
             Text(currentEngineLabel)
                 .font(HCFont.caption)
-                .foregroundStyle(HCColor.accentText)
+                .foregroundStyle(HCSkinColor.accentText)
                 .lineLimit(1)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
         // 調査中は押させない(抑止そのものは AppModel.selectCodeImpactAgent 側)。
+        .fixedSize()
         .disabled(busy)
         .pointingHandOnHover(disabled: busy)
     }
@@ -1205,21 +1019,12 @@ private struct CodeImpactOverlayView: View {
             }
         }
         .frame(height: 14)
-        .foregroundStyle(HCColor.keyText)
+        .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.keyText))
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(
             HCRadius.shape(HCRadius.keycap)
-                .fill(HCColor.keyCap))
-    }
-}
-
-private extension View {
-    /// 選ばれていないタブを隠す。組み立ては残すので、スクロール位置と進行中の表示が保たれる。
-    func tabVisibility(_ visible: Bool) -> some View {
-        opacity(visible ? 1 : 0)
-            .allowsHitTesting(visible)
-            .accessibilityHidden(!visible)
+                .fill(AppSettings.shared.isClay ? HCClay.troughFill : HCColor.keyCap))
     }
 }
 
@@ -1234,23 +1039,66 @@ private extension View {
 /// (doCommandBy 側で追加の判定が要らない理由もこれ)。この性質を使うために NSTextView
 /// ベースへ置き換えている。
 ///
-/// 高さは 1〜4 行ぶんに収まるよう sizeThatFits(_:nsView:context:) で都度計算し、
+/// 高さは 1〜8 行ぶんに収まるよう sizeThatFits(_:nsView:context:) で都度計算し、
 /// それを超える入力は NSScrollView(スクロールバー非表示)が内部でスクロールを引き受ける。
 /// プレースホルダは NSTextField(labelWithString:) を NSTextView の下に敷き、
 /// NSTextView 側を drawsBackground = false にすることで、本文が空の間だけ透けて見える
 /// (本文の描画順が上のため、クリックは常に NSTextView が受けてフォーカスに入れる)。
+/// 入力欄の余白や行の外側をクリックしても NSTextView にフォーカスを渡す容器。
+/// SwiftUI のホスティングビューがマウス移動のたびにカーソルを矢印へ戻すため、
+/// 編集できる間は移動のたびに I ビームを出し直す。
+private final class IBeamTextView: NSTextView {
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        if isSelectable { NSCursor.iBeam.set() }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if isSelectable { NSCursor.iBeam.set() } else { super.cursorUpdate(with: event) }
+    }
+}
+
+private final class FocusForwardingContainer: NSView {
+    weak var textView: NSTextView?
+
+    // 入力欄の幅は配置が決まったこの時点の幅に合わせる(sizeThatFits の仮の幅を使わない)。
+    override func layout() {
+        super.layout()
+        guard let textView, let scrollView = textView.enclosingScrollView else { return }
+        let width = scrollView.contentSize.width
+        guard width > 0 else { return }
+        textView.textContainer?.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        if textView.frame.width != width {
+            textView.setFrameSize(NSSize(width: width, height: max(textView.frame.height, 1)))
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let textView, textView.isEditable {
+            window?.makeFirstResponder(textView)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    // 文字の無い余白(プレースホルダの上や、1 行より下の部分)でもクリックで入力に入れるため、
+    // カーソルも I ビームにそろえる。そろえないと SwiftUI 側の I ビームと奪い合って点滅する。
+    override func resetCursorRects() {
+        if textView?.isSelectable == true { addCursorRect(bounds, cursor: .iBeam) }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if textView?.isSelectable == true { NSCursor.iBeam.set() } else { super.cursorUpdate(with: event) }
+    }
+}
+
 private struct MultilineInputField: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
-    let isEnabled: Bool
-    /// 呼び出し側の @FocusState の投影値をそのまま受け取り、Coordinator が双方向に同期する
-    /// (パネル表示時の自動フォーカス、パネル側 makeKey との連携、枠色の切り替えは
-    /// この inputFocused を見ている既存コードのままで機能し続ける)。
-    var isFocused: FocusState<Bool>.Binding
+    var isFocused: Binding<Bool>
     let onSubmit: () -> Void
 
-    /// 1〜4 行ぶんの高さの目安。sizeThatFits で使う。
-    private static let maxVisibleLines = 4
+    private static let maxVisibleLines = 8
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -1269,6 +1117,12 @@ private struct MultilineInputField: NSViewRepresentable {
         textView.textContainer?.widthTracksTextView = true
         textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = true
+        // 初期フレームが 0 幅のままだとクリックが NSTextView に届かず、フォーカスできない。
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: 1, height: CGFloat.greatestFiniteMagnitude)
+        textView.frame = NSRect(x: 0, y: 0, width: 1, height: 1)
         textView.font = HCFont.nsFont(forTextStyle: .callout)
         textView.textColor = NSColor(HCColor.textBody)
         textView.insertionPointColor = NSColor(HCColor.textBody)
@@ -1280,6 +1134,7 @@ private struct MultilineInputField: NSViewRepresentable {
         scrollView.hasVerticalScroller = false
         scrollView.hasHorizontalScroller = false
         scrollView.borderType = .noBorder
+        scrollView.documentCursor = .iBeam
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
         let placeholderLabel = coordinator.placeholderLabel
@@ -1293,7 +1148,8 @@ private struct MultilineInputField: NSViewRepresentable {
         // NSScrollView を drawsBackground = false にしていても、クリックは常にこの
         // 最前面のビューが受けるため、プレースホルダが見えている間もクリックで
         // 迷わず NSTextView にフォーカスできる。
-        let container = NSView()
+        let container = FocusForwardingContainer()
+        container.textView = textView
         container.addSubview(placeholderLabel)
         container.addSubview(scrollView)
         NSLayoutConstraint.activate([
@@ -1316,14 +1172,12 @@ private struct MultilineInputField: NSViewRepresentable {
         // 無条件に代入すると IME 変換中の marked text を巻き戻してしまう恐れがあるため
         // (textDidChange 経由で text 側は既に textView.string と同じ値になっているはずで、
         // ここに来るのは主に外部要因(送信後の input = "" クリア等)で text が変わった時)。
-        if textView.string != text {
+        if textView.string != text, !textView.hasMarkedText() {
             textView.string = text
         }
-        textView.isEditable = isEnabled
-        textView.isSelectable = isEnabled
-
+        // 同じ値でも代入するとカーソル領域が作り直され、親の再描画のたびにカーソルが矢印へ戻る。
         context.coordinator.placeholderLabel.stringValue = placeholder
-        context.coordinator.placeholderLabel.isHidden = !textView.string.isEmpty
+        context.coordinator.updatePlaceholderVisibility()
 
         if isFocused.wrappedValue, textView.window?.firstResponder !== textView {
             DispatchQueue.main.async {
@@ -1335,11 +1189,18 @@ private struct MultilineInputField: NSViewRepresentable {
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
         let textView = context.coordinator.textView
-        guard let textContainer = textView.textContainer, let layoutManager = textView.layoutManager
-        else { return nil }
-        textContainer.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
-        layoutManager.ensureLayout(for: textContainer)
-        let usedHeight = layoutManager.usedRect(for: textContainer).height
+        guard let layoutManager = textView.layoutManager else { return nil }
+        // SwiftUI は配置を決める前に仮の幅でも何度か問い合わせる。ここで入力欄の幅を書き換えると
+        // 仮の狭い幅が残って途中で折り返すため、高さは別に組んだ文字列で測るだけにする。
+        // 実際の幅は FocusForwardingContainer.layout() が決める。
+        let font = textView.font ?? HCFont.nsFont(forTextStyle: .callout)
+        let value = textView.string
+        let measured = (value.isEmpty || value.hasSuffix("\n") ? value + " " : value) as NSString
+        let usedHeight = measured.boundingRect(
+            with: NSSize(width: width, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        ).height
         let lineHeight = layoutManager.defaultLineHeight(for: textView.font ?? HCFont.nsFont(forTextStyle: .callout))
         let minHeight = lineHeight
         let maxHeight = lineHeight * CGFloat(Self.maxVisibleLines)
@@ -1350,7 +1211,7 @@ private struct MultilineInputField: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MultilineInputField
-        let textView = NSTextView()
+        let textView = IBeamTextView()
         let placeholderLabel = NSTextField(labelWithString: "")
 
         init(parent: MultilineInputField) {
@@ -1360,6 +1221,8 @@ private struct MultilineInputField: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             parent.text = textView.string
             updatePlaceholderVisibility()
+            // 行数に合わせて入力欄の高さを測り直させる。
+            textView.enclosingScrollView?.superview?.invalidateIntrinsicContentSize()
         }
 
         /// 変換中(未確定)の文字は「文書の変更」ではないため textDidChange が発火しない。
@@ -1404,11 +1267,6 @@ private struct MultilineInputField: NSViewRepresentable {
                 parent.onSubmit()
                 return true
             }
-            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-                // ここで消費すると CodeImpactOverlayView.onExitCommand(Esc で閉じる)に
-                // 届かなくなる。false を返して素通しし、レスポンダチェーンの先に委ねる。
-                return false
-            }
             return false
         }
     }
@@ -1437,7 +1295,7 @@ private struct ThinkingDots: View {
         HStack(spacing: 4) {
             ForEach(0..<Self.dotCount, id: \.self) { index in
                 Circle()
-                    .fill(HCColor.textDim)
+                    .fill(HCSkinColor.textDim)
                     .frame(width: Self.dotSize, height: Self.dotSize)
                     .opacity(pulsing ? 1 : 0.3)
                     // 明滅だけだと変化が乏しいため、点灯側で少しだけ大きくして脈動させる。
@@ -1489,14 +1347,14 @@ private struct QuestionBubbleRow: View {
 
     var body: some View {
         Text(text)
-            .font(HCFont.style(.subheadline, weight: .semibold))
-            .foregroundStyle(HCColor.textPrimary)
+            .textSelection(.enabled)
+            .font(HCFont.body)
+            .lineSpacing(3)
+            .foregroundStyle(HCSkinColor.textPrimary)
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(
-                HCRadius.shape(HCRadius.control)
-                    .fill(HCColor.surface))
+            .skinSurface(standardRadius: HCRadius.control)
             .frame(maxWidth: rowWidth.map { $0 * 0.8 }, alignment: .trailing)
             .frame(maxWidth: .infinity, alignment: .trailing)
             .background(
@@ -1606,6 +1464,7 @@ private struct CodeImpactResultView: View {
     /// 捨てて一律コード表示にする。フェンスに挟まれていない行は従来どおり行単位で描画する。
     fileprivate enum Segment {
         case text([Substring])
+        case table(ChatAnswerTable)
         case code(String)
         case mermaid(String)
         case choices(ChoicePrompt)
@@ -1686,7 +1545,19 @@ private struct CodeImpactResultView: View {
 
         func flushText() {
             guard !textBuffer.isEmpty else { return }
-            result.append(.text(textBuffer))
+            var start = 0
+            var index = 0
+            while index < textBuffer.count {
+                if let table = ChatAnswerTable.parse(textBuffer, at: index) {
+                    if start < index { result.append(.text(Array(textBuffer[start..<index]))) }
+                    result.append(.table(table))
+                    index += table.rows.count + 2
+                    start = index
+                } else {
+                    index += 1
+                }
+            }
+            if start < index { result.append(.text(Array(textBuffer[start...]))) }
             textBuffer = []
         }
 
@@ -1829,12 +1700,13 @@ private struct CodeImpactResultView: View {
     }
 
     /// セクション本文をプレーンテキストへ結合する(ページ内検索がセクション単位で検索語を
-    /// 含むか判定するために使う。CodeImpactOverlayView.openMatchingSections 参照)。
+    /// 含むか判定するために使う。CodeImpactAskPane.openMatchingSections 参照)。
     /// choices/weights/choicesPending は生 JSON を検索対象にしないため除く。
     fileprivate static func plainText(of segments: [Segment]) -> String {
         segments.map { segment -> String in
             switch segment {
             case .text(let lines): return lines.joined(separator: "\n")
+            case .table(let table): return table.markdown
             case .code(let code): return code
             case .mermaid(let code): return code
             case .choices, .weights, .deadlines, .promises, .choicesPending: return ""
@@ -1960,7 +1832,7 @@ private struct CodeImpactResultView: View {
             switch segment {
             case .text(let lines):
                 combinedText += lines.joined(separator: "\n")
-            case .code, .mermaid, .choices, .weights, .deadlines, .promises, .choicesPending:
+            case .table, .code, .mermaid, .choices, .weights, .deadlines, .promises, .choicesPending:
                 return false
             }
         }
@@ -1972,7 +1844,7 @@ private struct CodeImpactResultView: View {
     private func sectionView(section: Section) -> some View {
         if let title = section.title {
             if title == AgentCodeImpactAnalyzer.answerSectionTitle {
-                segmentBlock(section.segments)
+                segmentBlock(section.segments, answer: true)
             } else if title == AgentCodeImpactAnalyzer.nextStepSectionTitle {
                 // プロンプト側(AgentCodeImpactAnalyzer.questionPrompt)は「次に確認・作業
                 // すべきことが無ければ見出しごと出力しない」と指示済みだが、モデルが指示を
@@ -1992,11 +1864,11 @@ private struct CodeImpactResultView: View {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Image(systemName: "chevron.right")
                                 .font(HCFont.style(.caption1, weight: .semibold))
-                                .foregroundStyle(HCColor.textDim)
+                                .foregroundStyle(HCSkinColor.textDim)
                                 .rotationEffect(.degrees(isExpanded(title: title) ? 90 : 0))
                             Text(title)
                                 .font(HCFont.style(.callout, weight: .semibold))
-                                .foregroundStyle(HCColor.textPrimary)
+                                .foregroundStyle(HCSkinColor.textPrimary)
                             Spacer(minLength: 0)
                         }
                         .padding(.top, 10)
@@ -2012,7 +1884,7 @@ private struct CodeImpactResultView: View {
                 }
             }
         } else {
-            segmentBlock(section.segments)
+            segmentBlock(section.segments, answer: true)
         }
     }
 
@@ -2043,42 +1915,61 @@ private struct CodeImpactResultView: View {
             // 一番見せたい行としての例外)。
             Image(systemName: "arrow.right")
                 .font(HCFont.style(.callout, weight: .semibold))
-                .foregroundStyle(HCColor.accentText)
+                .foregroundStyle(HCSkinColor.accentText)
             VStack(alignment: .leading, spacing: 4) {
                 Text("次の一手")
                     .font(HCFont.style(.caption1, weight: .semibold))
-                    .foregroundStyle(HCColor.accentText)
+                    .foregroundStyle(HCSkinColor.accentText)
                 segmentBlock(segments)
             }
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            HCRadius.shape(HCRadius.control)
-                .fill(HCColor.surface))
+        .skinSurface(standardRadius: HCRadius.control)
         .padding(.top, 10)
     }
 
     @ViewBuilder
-    private func segmentBlock(_ segments: [Segment]) -> some View {
+    private func segmentBlock(_ segments: [Segment], answer: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-                segmentView(segment)
+            ForEach(Array(segments.enumerated()), id: \.offset) { index, segment in
+                segmentView(segment, highlightConclusion: answer && index == 0)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
-    private func segmentView(_ segment: Segment) -> some View {
+    private func segmentView(_ segment: Segment, highlightConclusion: Bool) -> some View {
         switch segment {
         case .text(let lines):
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                    lineView(String(line))
+                let first = highlightConclusion ? lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) : nil
+                ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                    let text = line.trimmingCharacters(in: .whitespaces)
+                    if index == first, text.hasPrefix("**"), text.hasSuffix("**"), text.count > 4 {
+                        Text(linkedInlineMarkdown(text))
+                            .font(HCFont.title3)
+                            .foregroundStyle(HCSkinColor.textPrimary)
+                            .lineSpacing(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.leading, 12)
+                            .overlay(alignment: .leading) {
+                                Capsule().fill(HCSkinColor.accentText).frame(width: 3)
+                            }
+                            .padding(.vertical, 4)
+                    } else {
+                        lineView(String(line))
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+        case .table(let table):
+            if let visual = ChatAnswerVisual(table: table) {
+                ChatAnswerVisualView(table: table, visual: visual, markdown: linkedInlineMarkdown)
+            } else {
+                ChatAnswerTableView(table: table, markdown: linkedInlineMarkdown)
+            }
         case .code(let code):
             fenceCodeView(code)
         case .mermaid(let code):
@@ -2145,11 +2036,11 @@ private struct CodeImpactResultView: View {
         } else if text.hasPrefix("### ") {
             Text(String(text.dropFirst(4)))
                 .font(HCFont.style(.title3, weight: .bold))
-                .foregroundStyle(HCColor.textPrimary)
+                .foregroundStyle(HCSkinColor.textPrimary)
                 .padding(.top, 16)
         } else if raw.trimmingCharacters(in: .whitespaces) == "---" {
             Rectangle()
-                .fill(HCColor.divider)
+                .fill(HCSkinColor.divider)
                 .frame(height: 1)
                 .padding(.vertical, 8)
         } else if raw.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -2157,7 +2048,7 @@ private struct CodeImpactResultView: View {
         } else {
             Text(linkedInlineMarkdown(raw))
                 .font(HCFont.body)
-                .foregroundStyle(HCColor.textBody)
+                .foregroundStyle(HCSkinColor.textBody)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -2173,7 +2064,7 @@ private struct CodeImpactResultView: View {
                 .frame(width: 3)
             Text(linkedInlineMarkdown(body))
                 .font(HCFont.body)
-                .foregroundStyle(HCColor.textDim)
+                .foregroundStyle(HCSkinColor.textDim)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -2210,7 +2101,7 @@ private struct CodeImpactResultView: View {
             leading()
             Text(linkedInlineMarkdown(body))
                 .font(HCFont.body)
-                .foregroundStyle(HCColor.textBody)
+                .foregroundStyle(HCSkinColor.textBody)
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -2232,13 +2123,13 @@ private struct CodeImpactResultView: View {
     private func pathBulletRow(pathToken: String, description: String, url: URL) -> some View {
         var pathRun = AttributedString(pathToken)
         pathRun.font = HCFont.monospaced(size: 12)
-        pathRun.foregroundColor = HCColor.accentText
+        pathRun.foregroundColor = AppSettings.shared.isClay ? HCClay.primary : HCColor.accentText
         pathRun.underlineStyle = Text.LineStyle.single
         pathRun.link = url
 
         var descriptionRun = AttributedString(" — \(description)")
         descriptionRun.font = HCFont.body
-        descriptionRun.foregroundColor = HCColor.textBody
+        descriptionRun.foregroundColor = AppSettings.shared.isClay ? HCClay.text : HCColor.textBody
 
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text("•")
@@ -2424,12 +2315,10 @@ private struct CodeImpactResultView: View {
     private func chipLabel(_ text: String) -> some View {
         Text(text)
             .font(HCFont.monospaced(size: 10.5))
-            .foregroundStyle(HCColor.accentText)
+            .foregroundStyle(HCSkinColor.accentText)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(
-                HCRadius.shape(HCRadius.chip)
-                    .fill(HCColor.surface))
+            .skinChip(standardRadius: HCRadius.chip)
     }
 
     /// inlineMarkdownText(SummaryView.swift 側の共通実装)に加えて、本文中の
@@ -2454,7 +2343,7 @@ private struct CodeImpactResultView: View {
             }
             var linkRun = AttributedString(String(text[token.range]))
             linkRun.link = token.url
-            linkRun.foregroundColor = HCColor.accentText
+            linkRun.foregroundColor = AppSettings.shared.isClay ? HCClay.primary : HCColor.accentText
             linkRun.underlineStyle = Text.LineStyle.single
             result += linkRun
             cursor = token.range.upperBound
@@ -2515,7 +2404,6 @@ private struct ChoicesView: View {
     let prompt: CodeImpactResultView.ChoicePrompt
     let model: AppModel
     let isInteractive: Bool
-
     /// 選択中の通常オプションの label。「その他」を選ぶとこちらは nil に戻す
     /// (通常オプションと「その他」は排他)。
     @State private var selectedLabel: String?
@@ -2526,7 +2414,7 @@ private struct ChoicesView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text(prompt.question)
                 .font(HCFont.style(.callout, weight: .semibold))
-                .foregroundStyle(HCColor.textPrimary)
+                .foregroundStyle(HCSkinColor.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(spacing: 6) {
@@ -2537,6 +2425,9 @@ private struct ChoicesView: View {
                     ) {
                         selectedLabel = option.label
                         isOtherSelected = false
+                        // AI チャットでは既定ボタンを張らないので、入力欄へフォーカスを戻して
+                        // Return を入力欄の送信(選んだ回答の送信)に届ける。
+                        model.codeImpactInputFocusRequest += 1
                     }
                 }
                 otherRow
@@ -2545,22 +2436,16 @@ private struct ChoicesView: View {
             HStack {
                 Spacer()
                 Button("送信", action: submit)
+                    .clayPrimaryButton()
                     .buttonStyle(.hcPrimary)
                     .controlSize(.small)
                     .disabled(!canSubmit)
-                    // 選択肢をクリックすると入力欄からフォーカスが外れ、Return が
-                    // どこにも届かずビープ音になる。ウィンドウ単位で効く既定アクションを
-                    // 割り当て、フォーカスの位置に関わらず Enter で送信できるようにする
-                    // (入力欄がフォーカスされている間は MultilineInputField(NSTextView)側の
-                    // doCommandBy: が Return を先に受け取り true を返して処理を終えるため、
-                    // 追加質問の送信とは衝突しない)。送信できない間は割り当てない。
-                    .keyboardShortcut(canSubmit && isInteractive ? .defaultAction : nil)
             }
         }
         .disabled(!isInteractive)
         .opacity(isInteractive ? 1 : 0.75)
         // 選択状態を model.codeImpactPendingChoiceAnswer へ反映し、入力欄の Enter 送信
-        // (CodeImpactOverlayView.submit())からも同じ回答を送れるようにする。isInteractive が
+        // (CodeImpactAskPane.submit())からも同じ回答を送れるようにする。isInteractive が
         // false になった(新しいターンが積まれて過去ターン扱いになった等)場合や、このビュー
         // 自体が消える場合は、他ターンの選択を誤って引き継がないよう nil に戻す。
         .onChange(of: selectedLabel) { _, _ in syncPendingAnswer() }
@@ -2620,23 +2505,21 @@ private struct ChoicesView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(label)
                         .font(HCFont.style(.callout, weight: .semibold))
-                        .foregroundStyle(HCColor.textPrimary)
+                        .foregroundStyle(HCSkinColor.textPrimary)
                     if let detail {
                         Text(detail)
                             .font(HCFont.caption)
-                            .foregroundStyle(HCColor.textDim)
+                            .foregroundStyle(HCSkinColor.textDim)
                     }
                 }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(
-                HCRadius.shape(HCRadius.control)
-                    .fill(HCColor.surface))
+            .skinSurface(standardRadius: HCRadius.control)
             .overlay(
-                HCRadius.shape(HCRadius.control)
-                    .stroke(isSelected ? HCColor.accentStroke : Color.clear, lineWidth: 1.2))
+                HCRadius.shape(clayOptionRadius)
+                    .stroke(isSelected ? HCSkinColor.accentStroke : Color.clear, lineWidth: 1.2))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2656,17 +2539,15 @@ private struct ChoicesView: View {
                     radioMark(isSelected: isOtherSelected)
                     Text("その他")
                         .font(HCFont.style(.callout, weight: .semibold))
-                        .foregroundStyle(HCColor.textPrimary)
+                        .foregroundStyle(HCSkinColor.textPrimary)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(
-                    HCRadius.shape(HCRadius.control)
-                        .fill(HCColor.surface))
+                .skinSurface(standardRadius: HCRadius.control)
                 .overlay(
-                    HCRadius.shape(HCRadius.control)
-                        .stroke(isOtherSelected ? HCColor.accentStroke : Color.clear, lineWidth: 1.2))
+                    HCRadius.shape(clayOptionRadius)
+                        .stroke(isOtherSelected ? HCSkinColor.accentStroke : Color.clear, lineWidth: 1.2))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2676,15 +2557,10 @@ private struct ChoicesView: View {
                 TextField("自由に入力", text: $otherText)
                     .textFieldStyle(.plain)
                     .font(HCFont.callout)
-                    .foregroundStyle(HCColor.textBody)
+                    .foregroundStyle(HCSkinColor.textBody)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(
-                        HCRadius.shape(HCRadius.control)
-                            .fill(HCColor.panel))
-                    .overlay(
-                        HCRadius.shape(HCRadius.control)
-                            .stroke(HCColor.strokeLine, lineWidth: 1))
+                    .skinInput(standardFill: HCColor.panel, standardStroke: HCColor.strokeLine)
                     .padding(.leading, 26)
                     .onSubmit {
                         if canSubmit { submit() }
@@ -2693,10 +2569,15 @@ private struct ChoicesView: View {
         }
     }
 
+    /// 選択中の枠線は面の角丸に合わせる。標準は元の HCRadius.control のまま。
+    private var clayOptionRadius: CGFloat {
+        AppSettings.shared.isClay ? HCClay.radiusRow : HCRadius.control
+    }
+
     private func radioMark(isSelected: Bool) -> some View {
         ZStack {
             Circle()
-                .stroke(isSelected ? HCColor.accentStroke : HCColor.strokeLine, lineWidth: 1.2)
+                .stroke(isSelected ? HCSkinColor.accentStroke : HCSkinColor.strokeLine, lineWidth: 1.2)
                 .frame(width: 16, height: 16)
             if isSelected {
                 Circle()
@@ -2798,16 +2679,14 @@ private final class ResolvedPathCache {
 /// フェンスをそのまま表示するときの共通の見た目。コードセグメントと、mermaid の
 /// 描画失敗時のフォールバック(MermaidBlockView)の両方から使う。フェンス記号(```)自体は
 /// 呼び出し側で既に取り除かれているので、ここでは中身だけを描画する。
-private func fenceCodeView(_ code: String) -> some View {
+@MainActor private func fenceCodeView(_ code: String) -> some View {
     Text(code)
         .font(HCFont.monospaced(size: 11))
-        .foregroundStyle(HCColor.textBody)
+        .foregroundStyle(HCSkinColor.textBody)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)
-        .background(
-            HCRadius.shape(HCRadius.control)
-                .fill(HCColor.surface))
+        .skinSurface(standardRadius: HCRadius.control)
 }
 
 /// mermaid セグメント 1 つ分の描画。MermaidDiagramView(WKWebView)に描画を任せ、

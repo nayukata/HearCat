@@ -307,7 +307,7 @@ enum AgentCodeImpactStream {
         // --setting-sources で読み込むプロジェクト設定(資料フォルダ側の .claude/settings.json 等)に
         // Bash 等の許可があれば、それだけで通ってしまう。利用可能なツールそのものを固定するのは
         // --tools の役目なので、読み取り専用ツールだけに絞る(資料フォルダが無ければ Read すら
-        // 与えず、文字起こしだけで答えさせる設計に合わせて全ツールを無効化する)。
+        // 与えず、全ツールを無効化する)。
         if config.includeTools {
             args += ["--tools", hasReferenceFolder ? "Read,Grep,Glob" : ""]
         }

@@ -205,6 +205,9 @@ struct MainWindow: View {
             expandDateSection(forSessionID: request)
             model.mainWindowSelectionRequest = nil
         }
+        .onChange(of: selection.contains(Self.liveID)) {
+            if !selection.contains(Self.liveID) { model.liveDetailTab = .main }
+        }
         // 移動・改名でセッション ID が変わったとき、旧 ID を選んでいる場合だけ新 ID へ張り替える。
         .onChange(of: model.lastSessionIDChange) {
             guard let change = model.lastSessionIDChange else { return }
@@ -296,19 +299,25 @@ struct MainWindow: View {
 
     private var sidebar: some View {
         List(selection: $selection) {
+            if model.status.active {
+                Section("進行中") {
+                    Label("ライブ文字起こし", systemImage: "dot.radiowaves.left.and.right")
+                        .clayForeground(HCClay.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .simultaneousGesture(TapGesture().onEnded { model.liveDetailTab = .main })
+                        .tag(Self.liveID)
+                        .claySelectedRowBackground(selection.contains(Self.liveID))
+                }
+            }
             if isSearching {
                 searchSection
             } else {
-                if model.status.active {
-                    Section("進行中") {
-                        Label("ライブ", systemImage: "dot.radiowaves.left.and.right")
-                            .tag(Self.liveID)
-                    }
-                }
                 Section("グループ") {
                     if model.folders.isEmpty {
                         Text("下の「新しいグループ」から作れます")
                             .foregroundStyle(.tertiary)
+                            .clayForeground(HCClay.subText)
                             .font(HCFont.caption)
                     } else {
                         ForEach(model.folders, id: \.self) { folder in
@@ -319,7 +328,7 @@ struct MainWindow: View {
                 unclassifiedSection(pastSessions.filter { $0.folder == nil })
             }
         }
-        .searchable(text: $searchText, placement: .sidebar, prompt: "名前と本文を検索")
+        .modifier(SidebarSkin(searchText: $searchText))
         // 検索中の名前変更や移動で一覧が変わっても、結果が古いまま残らないようにする。
         .onChange(of: searchText) { refreshSearch() }
         .onChange(of: model.sessions) { refreshSearch() }
@@ -329,6 +338,52 @@ struct MainWindow: View {
         .navigationSplitViewColumnWidth(min: 220, ideal: 260)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             newFolderBar
+        }
+    }
+
+    /// クレイは件数を自前で右端に置くので、件数はここに含める。標準の .badge は folderHeader 側で付ける。
+    @ViewBuilder
+    private func folderHeaderLabel(_ folder: String, count: Int) -> some View {
+        if model.settings.isClay {
+            HStack(spacing: 8) {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(HCClay.primary)
+                    .frame(width: 20)
+                Text(folder)
+                    .foregroundStyle(HCClay.text)
+                    .lineLimit(1)
+                // どのグループに関連フォルダが設定済みかをサイドバーで一目で
+                // 分かるようにする。件数と喧嘩しないよう、名前の側に収めて右端は件数に譲る。
+                if let path = model.settings.referenceFolders[folder] {
+                    referenceFolderChip(path: path)
+                }
+                Spacer(minLength: 4)
+                // .badge だと選択行で文字色が系統色に切り替わり、クレイの面の上で読めなくなる。
+                // .badge と同じく 0 件は出さない。
+                if count > 0 {
+                    Text("\(count)")
+                        .font(HCFont.caption)
+                        .foregroundStyle(HCClay.subText)
+                        .monospacedDigit()
+                        .fixedSize()
+                }
+            }
+            // 読み上げを「名前と件数」の1要素に戻す(.badge が担っていた)。
+            .accessibilityElement(children: .combine)
+        } else {
+            Label {
+                HStack(spacing: 6) {
+                    Text(folder)
+                    // どのグループに関連フォルダが設定済みかをサイドバーで一目で
+                    // 分かるようにする。badge(セッション数)と喧嘩しないよう、
+                    // タイトル側の HStack に収めて右端は badge に譲る。
+                    if let path = model.settings.referenceFolders[folder] {
+                        referenceFolderChip(path: path)
+                    }
+                }
+            } icon: {
+                Image(systemName: "folder")
+            }
         }
     }
 
@@ -346,6 +401,7 @@ struct MainWindow: View {
             if searchResults.isEmpty {
                 Text("一致するセッションがありません")
                     .foregroundStyle(.secondary)
+                    .clayForeground(HCClay.subText)
             } else {
                 ForEach(searchResults) { session in
                     sessionRow(session)
@@ -363,6 +419,7 @@ struct MainWindow: View {
             Section {
                 Text("録音したセッションがここに並びます")
                     .foregroundStyle(.tertiary)
+                    .clayForeground(HCClay.subText)
                     .font(HCFont.caption)
             } header: {
                 unclassifiedHeader
@@ -423,15 +480,18 @@ struct MainWindow: View {
             Image(systemName: "chevron.right")
                 .rotationEffect(.degrees(collapsedDateSections.contains(bucket) ? 0 : 90))
                 .foregroundStyle(.secondary)
+                .clayForeground(HCClay.subText)
                 .font(HCFont.caption)
                 .frame(width: 16, height: 16)
             Text(bucket.title)
                 .foregroundStyle(.secondary)
+                .clayForeground(HCClay.subText)
             Spacer()
             if collapsedDateSections.contains(bucket) {
                 Text("\(count)")
                     .font(HCFont.caption)
                     .foregroundStyle(.tertiary)
+                    .clayForeground(HCClay.subText)
             }
         }
         .contentShape(Rectangle())
@@ -469,6 +529,7 @@ struct MainWindow: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+            .clayForeground(HCClay.text)
             .pointingHandOnHover()
             Spacer()
             // 取り込めるものが2種類(受け取ったセッションと、会議アプリの文字起こし)
@@ -488,14 +549,21 @@ struct MainWindow: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .foregroundStyle(.secondary)
+            .clayForeground(HCClay.text)
             .help("記録を取り込む")
             .pointingHandOnHover()
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, model.settings.isClay ? 10 : 8)
         // 一覧の上に浮かせている帯なので、地を敷かないと下を流れる行が透けて重なる。
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
+        .modifier(ClayBarBackground())
+        .overlay(alignment: .top) {
+            if model.settings.isClay {
+                Rectangle().fill(HCClay.hairline).frame(height: 1)
+            } else {
+                Divider()
+            }
+        }
     }
 
     /// グループの見出し行1行だけを出す(サイドバーではグループの中身を展開しない。
@@ -509,20 +577,8 @@ struct MainWindow: View {
     /// 行をクリックするとグループ画面を選択する。
     /// ドラッグ&ドロップ(並べ替え・セッションの受け入れ)と右クリックメニューはこの行に付く。
     private func folderHeader(_ folder: String, count: Int) -> some View {
-        Label {
-            HStack(spacing: 6) {
-                Text(folder)
-                // どのグループに関連フォルダが設定済みかをサイドバーで一目で
-                // 分かるようにする。badge(セッション数)と喧嘩しないよう、
-                // タイトル側の HStack に収めて右端は badge に譲る。
-                if let path = model.settings.referenceFolders[folder] {
-                    referenceFolderChip(path: path)
-                }
-            }
-        } icon: {
-            Image(systemName: "folder")
-        }
-        .badge(count)
+        folderHeaderLabel(folder, count: count)
+            .modifier(StandardBadge(count: count))
         // tag は List の選択ハイライト表示用。ただしドラッグ元の行は List のクリック選択が
         // 効かないため、実際の選択は下の onTapGesture が selection を直接書いて行う
         // (接頭辞 group: は folderDragPrefix (ドラッグのペイロード) とは別物)。
@@ -606,10 +662,9 @@ struct MainWindow: View {
                 }
             }
         }
-        .listRowBackground(
-            dropTargetFolder == folder
-                ? HCRadius.shape(HCRadius.chip).fill(HCColor.cinnamon.opacity(0.22))
-                : nil)
+        .modifier(FolderRowBackground(
+            isDropTarget: dropTargetFolder == folder,
+            isSelected: selection.contains(Self.groupSelectionTag(folder))))
         // 挿入線。行として挟むと List が最低高さを取って行間が開くため、行の上縁/下縁に重ねる。
         .overlay(alignment: .top) {
             if insertionTargetFolder == folder, insertionEdge(for: folder) == .top {
@@ -631,15 +686,19 @@ struct MainWindow: View {
             Text(URL(fileURLWithPath: path).lastPathComponent)
         }
         .font(HCFont.caption)
+        .clayForeground(HCClay.subText)
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
-        .background(Capsule().fill(.quaternary))
+        .modifier(ReferenceChipBackground())
+        .lineLimit(model.settings.isClay ? 1 : nil)
+        .layoutPriority(model.settings.isClay ? -1 : 0)
         .help(path)
     }
 
     private func sessionRow(_ session: SessionInfo) -> some View {
         SessionRow(session: session, sessionsVersion: model.sessionsVersion)
             .tag(session.id)
+            .claySelectedRowBackground(selection.contains(session.id))
             // 実績のある素の draggable に戻す (プレビュー付きはドロップ判定が死んだ)。
             // ドラッグ開始のフックは onDrag 側 (グループ行) にしか無いため、
             // 直前のグループドラッグがキャンセルされていた場合の記録消しはここでは行わない。
@@ -1036,8 +1095,10 @@ struct SessionRow: View {
             if session.name.isEmpty {
                 Text(SessionRow.untitledPlaceholder)
                     .foregroundStyle(.tertiary)
+                    .clayForeground(HCClay.subText)
             } else {
                 Text(session.name)
+                    .clayForeground(HCClay.text)
             }
             HStack(spacing: 6) {
                 Text(session.startDate.formatted(date: .numeric, time: .shortened))
@@ -1053,6 +1114,7 @@ struct SessionRow: View {
             }
             .font(HCFont.caption)
             .foregroundStyle(.secondary)
+            .clayForeground(HCClay.subText)
             // 何の話だったかの手がかり。名前を付けていないセッションは日時しか
             // 手がかりが無く、1件ずつ開いて確かめることになるため。
             // 読めるものが無いセッションでは行を足さない(空行で高さだけ変えない)。
@@ -1060,6 +1122,7 @@ struct SessionRow: View {
                 Text(preview)
                     .font(HCFont.caption)
                     .foregroundStyle(.secondary)
+                    .clayForeground(HCClay.subText)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -1067,6 +1130,183 @@ struct SessionRow: View {
         .padding(.vertical, 2)
         .task(id: PreviewKey(id: session.id, version: sessionsVersion)) {
             preview = await SessionPreviewCache.shared.preview(for: session)
+        }
+    }
+}
+
+/// サイドバーの見た目。クレイは自前の検索欄と地を使い、標準は .searchable のままにする。
+/// 検索欄の置き方が構造から違うため、ここだけ分岐する。
+private struct SidebarSkin: ViewModifier {
+    @Binding var searchText: String
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content
+                .scrollContentBackground(.hidden)
+                .background(HCClay.window)
+                .background(SidebarSelectionHighlightRemover())
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    HCClaySearchField(text: $searchText, prompt: "名前と本文を検索")
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                }
+        } else {
+            content
+                .searchable(text: $searchText, placement: .sidebar, prompt: "名前と本文を検索")
+        }
+    }
+}
+
+/// サイドバーの表(NSTableView)の標準の選択ハイライトを消す。選択行はクレイの面で見せるので、
+/// 標準の塗りが重なると面の立体感が潰れ、選択色の文字も読めなくなる。
+/// SwiftUI の List には標準の選択塗りだけを外す手段が無く、AppKit 側の設定で止める。
+/// List の背後に置いた自分の祖先のうち、最も近くで NSScrollView(documentView が表)を
+/// 含むものだけを対象にし、詳細側など別の表は触らない。
+private struct SidebarSelectionHighlightRemover: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { RemoverView() }
+
+    // SwiftUI は表の設定を戻すことがあるため、更新のたびに .none を保つ。
+    func updateNSView(_ view: NSView, context: Context) {
+        (view as? RemoverView)?.apply()
+    }
+
+    static func dismantleNSView(_ view: NSView, coordinator: ()) {
+        (view as? RemoverView)?.restore()
+    }
+
+    private final class RemoverView: NSView {
+        private weak var table: NSTableView?
+        private var originalStyle: NSTableView.SelectionHighlightStyle?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { restore() } else { apply() }
+        }
+
+        // SwiftUI が表を作り直すと弱参照が切れる。そのときだけ探し直して設定する。
+        override func layout() {
+            super.layout()
+            if table == nil { apply() }
+        }
+
+        // 標準へ戻すとき表が使い回されても選択色が出るよう、消す前の値へ戻す。
+        // 値を控えられていなければ、サイドバーの List の既定である .sourceList にする。
+        func restore() {
+            table?.selectionHighlightStyle = originalStyle ?? .sourceList
+            originalStyle = nil
+            table = nil
+        }
+
+        func apply() {
+            guard window != nil else { return }
+            if let table {
+                table.selectionHighlightStyle = .none
+                return
+            }
+            var ancestor = superview
+            while let current = ancestor {
+                if let found = Self.sidebarTable(in: current) {
+                    originalStyle = found.selectionHighlightStyle
+                    found.selectionHighlightStyle = .none
+                    table = found
+                    return
+                }
+                ancestor = current.superview
+            }
+        }
+
+        private static func sidebarTable(in root: NSView) -> NSTableView? {
+            if let scroll = root as? NSScrollView, let table = scroll.documentView as? NSTableView {
+                return table
+            }
+            for child in root.subviews {
+                if let found = sidebarTable(in: child) { return found }
+            }
+            return nil
+        }
+    }
+}
+
+/// クレイのときだけ、選択中の行にクレイの面を敷く。標準は何も付けない。
+private struct ClaySelectedRowBackground: ViewModifier {
+    let isSelected: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay, isSelected {
+            content.listRowBackground(
+                Color.clear
+                    .clay(radius: 14, depth: .low)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1))
+        } else {
+            content
+        }
+    }
+}
+
+private extension View {
+    func claySelectedRowBackground(_ isSelected: Bool) -> some View {
+        modifier(ClaySelectedRowBackground(isSelected: isSelected))
+    }
+}
+
+/// グループ行の背景。標準は HEAD どおりドロップ先だけ塗り、クレイは選択行にも面を敷く。
+private struct FolderRowBackground: ViewModifier {
+    let isDropTarget: Bool
+    let isSelected: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            if isDropTarget {
+                content.listRowBackground(
+                    HCClay.shape(14).fill(HCColor.cinnamon.opacity(0.22)).padding(.horizontal, 6))
+            } else {
+                content.claySelectedRowBackground(isSelected)
+            }
+        } else {
+            content.listRowBackground(
+                isDropTarget
+                    ? HCRadius.shape(HCRadius.chip).fill(HCColor.cinnamon.opacity(0.22))
+                    : nil)
+        }
+    }
+}
+
+/// 標準だけ .badge を付ける。クレイは件数をラベル側に持つ。
+private struct StandardBadge: ViewModifier {
+    let count: Int
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content
+        } else {
+            content.badge(count)
+        }
+    }
+}
+
+private struct ClayBarBackground: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content.background(HCClay.window)
+        } else {
+            content.background(.bar)
+        }
+    }
+}
+
+private struct ReferenceChipBackground: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content.background(Capsule().fill(HCClay.troughFill))
+        } else {
+            content.background(Capsule().fill(.quaternary))
         }
     }
 }

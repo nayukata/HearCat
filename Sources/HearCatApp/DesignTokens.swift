@@ -211,16 +211,14 @@ enum HCMotion {
 
     // MARK: - AppKit 側(NSAnimationContext)のパネル開閉に使う値
     //
-    // NudgeOverlayController / CodeImpactOverlayController は SwiftUI の Animation を
+    // NudgeOverlayController は SwiftUI の Animation を
     // 使えない(NSPanel の frame・alpha を直接動かすため)ので、対応する AppKit の型で持つ。
 
     /// パネルが開くときの所要時間。
     static let panelOpenDuration: CFTimeInterval = 0.30
     /// パネルが閉じるときの所要時間。
     static let panelCloseDuration: CFTimeInterval = 0.14
-    /// パネルが開くときの速度曲線。呼び出し元(NudgeOverlayController /
-    /// CodeImpactOverlayController)が @MainActor のため、ここも合わせて隔離する
-    /// (CAMediaTimingFunction は Sendable ではない)。
+    /// CAMediaTimingFunction は Sendable ではないため、呼び出し側と同じ MainActor に隔離する。
     @MainActor static let panelOpenTiming = CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
     /// パネルが閉じるときの速度曲線。
     @MainActor static let panelCloseTiming = CAMediaTimingFunction(name: .easeIn)
@@ -367,7 +365,7 @@ enum HCColor {
 
     /// 実際に描画される場所の外観(ダーク/ライト)で解決される動的な色を作る。
     /// SwiftUI の colorScheme 分岐と違い、AppKit 直書き(NSTextView 等)でもそのまま効く。
-    private static func adaptive(dark: Color, light: Color) -> Color {
+    static func adaptive(dark: Color, light: Color) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             return NSColor(isDark ? dark : light)
@@ -881,4 +879,724 @@ struct RecBadge: View {
         }
         .onAppear { dimmed = true }
     }
+}
+
+
+// MARK: - クレイ(履歴ウィンドウとメニューバーのパネル専用)
+
+/// クレイ調の色・角丸・影の値。履歴ウィンドウとメニューバーのパネルだけが使う。
+/// 影とハイライトは面の色から作った色で、純粋な黒・白は使わない。
+/// 他の画面の見た目を変えないよう、HCColor の既存トークンとは混ぜない。
+enum HCClay {
+    private static func hex(_ value: UInt32) -> Color {
+        Color(
+            red: Double(value >> 16 & 0xFF) / 255,
+            green: Double(value >> 8 & 0xFF) / 255,
+            blue: Double(value & 0xFF) / 255)
+    }
+
+    // MARK: 色
+
+    /// ウィンドウ・パネルの背景。
+    static let ground = HCColor.adaptive(dark: hex(0x191210), light: hex(0xF3E9D7))
+    /// サイドバーや、一段上に載る大きい面。
+    static let window = HCColor.adaptive(dark: hex(0x281D19), light: hex(0xF8EFDF))
+    /// カード・行・ボタンの面。
+    static let surface = HCColor.adaptive(dark: hex(0x3A2A23), light: hex(0xFFF7E9))
+    static let text = HCColor.adaptive(dark: hex(0xF5E6D3), light: hex(0x493025))
+    /// 補助の文字。ライトは指定値 #89776A だと面の上で比 4.0 に落ちるため、4.5 を割らない濃さにしている。
+    static let subText = HCColor.adaptive(dark: hex(0xB9A698), light: hex(0x796658))
+    static let primary = HCColor.adaptive(dark: hex(0xFFC39E), light: hex(0x5A3828))
+    static let primaryText = HCColor.adaptive(dark: hex(0x302018), light: hex(0xFFF5DF))
+
+    /// 面の外側に落とす影の色(地を濃くした色)。不透明度は使う側で掛ける。
+    static let outerShadow = HCColor.adaptive(dark: hex(0x050303), light: hex(0x8C6A45))
+    /// 破壊的な操作の文字色。面(surface)の上で比 4.5 以上。
+    static let destructiveText = HCColor.adaptive(dark: hex(0xF08C8C), light: hex(0xA83333))
+    /// 面の区切り線。
+    static let hairline = HCColor.adaptive(dark: hex(0x4A372E), light: hex(0xE6D5B8))
+
+    /// へこみの底の色。地より一段暗い。
+    static let troughFill = HCColor.adaptive(dark: hex(0x100A08), light: hex(0xE9DCC3))
+    static let troughShade = HCColor.adaptive(dark: hex(0x050303), light: hex(0x9B7B55))
+    static let troughEdge = HCColor.adaptive(dark: hex(0x3A2A23), light: hex(0xFFF9EC))
+
+    // MARK: 角丸
+
+    /// 行・小さいカード(高さ 40〜80pt)。
+    static let radiusRow: CGFloat = 16
+    /// パネル内のまとまったカード。
+    static let radiusCard: CGFloat = 18
+    /// 履歴ウィンドウ中央の大きい容器。
+    static let radiusContainer: CGFloat = 26
+
+    static func shape(_ radius: CGFloat) -> RoundedRectangle {
+        RoundedRectangle(cornerRadius: radius, style: .continuous)
+    }
+
+    // MARK: 面の種類と厚み
+
+    enum Tone {
+        case surface, window, primary
+
+        var fill: Color {
+            switch self {
+            case .surface: return HCClay.surface
+            case .window: return HCClay.window
+            case .primary: return HCClay.primary
+            }
+        }
+
+        /// 上辺・左辺の内側に入れる明るい影の色。面の色を明るくしたもの。
+        var highlight: Color {
+            switch self {
+            case .surface: return HCColor.adaptive(dark: HCClay.hex(0x5A453B), light: HCClay.hex(0xFFFDF5))
+            case .window: return HCColor.adaptive(dark: HCClay.hex(0x453329), light: HCClay.hex(0xFFFCF4))
+            case .primary: return HCColor.adaptive(dark: HCClay.hex(0xFFE1CB), light: HCClay.hex(0x87604A))
+            }
+        }
+
+        /// 下辺・右辺の内側に入れる暗い影の色。面の色を濃くしたもの。
+        var shade: Color {
+            switch self {
+            case .surface: return HCColor.adaptive(dark: HCClay.hex(0x1C1310), light: HCClay.hex(0xD2B48A))
+            case .window: return HCColor.adaptive(dark: HCClay.hex(0x150E0C), light: HCClay.hex(0xDCC6A2))
+            case .primary: return HCColor.adaptive(dark: HCClay.hex(0xD78F66), light: HCClay.hex(0x341E13))
+            }
+        }
+    }
+
+    /// 厚み。主ボタンは他の面より影を強くする。
+    enum Depth {
+        case low, regular, high
+
+        var innerRadius: (light: CGFloat, shade: CGFloat) {
+            switch self {
+            case .low: return (4, 5)
+            case .regular: return (5, 6)
+            case .high: return (6, 7)
+            }
+        }
+        var innerOffset: (light: CGFloat, shade: CGFloat) {
+            switch self {
+            case .low: return (2.5, 3)
+            case .regular: return (3, 3.5)
+            case .high: return (3.5, 4)
+            }
+        }
+        var innerOpacity: (light: Double, shade: Double) {
+            switch self {
+            case .low: return (0.85, 0.45)
+            case .regular: return (0.9, 0.55)
+            case .high: return (0.95, 0.7)
+            }
+        }
+        var outer: (radius: CGFloat, y: CGFloat, opacity: Double) {
+            switch self {
+            case .low: return (10, 5, 0.18)
+            case .regular: return (14, 8, 0.24)
+            case .high: return (16, 9, 0.32)
+            }
+        }
+    }
+}
+
+/// クレイの面。地より明るい一色の面に、内側の影2つで縁だけを丸く膨らませ、
+/// 外側には真下へずらした大きくぼかした影を1つだけ落とす。中央は平らで、グラデーションは入れない。
+/// 左上に明るい外側の影を付けると凸のニューモーフィズムになるので付けない。
+private struct HCClayModifier<S: Shape>: ViewModifier {
+    let shape: S
+    let tone: HCClay.Tone
+    let depth: HCClay.Depth
+    var sunk: Bool = false
+
+    func body(content: Content) -> some View {
+        let radius = depth.innerRadius
+        let offset = depth.innerOffset
+        let opacity = depth.innerOpacity
+        let outer = depth.outer
+        content.background(
+            shape
+                .fill(
+                    tone.fill
+                        .shadow(.inner(
+                            color: tone.highlight.opacity(opacity.light),
+                            radius: radius.light, x: offset.light, y: offset.light))
+                        .shadow(.inner(
+                            color: tone.shade.opacity(opacity.shade),
+                            radius: radius.shade, x: -offset.shade, y: -offset.shade))
+                )
+                .shadow(
+                    color: HCClay.outerShadow.opacity(outer.opacity * (sunk ? 0.4 : 1)),
+                    radius: sunk ? outer.radius * 0.35 : outer.radius,
+                    x: 0, y: sunk ? 1 : outer.y))
+    }
+}
+
+/// 地を押し込んだようなへこみ。入力欄・切り替えの溝・スイッチの溝に使う。
+/// 内側の上辺に暗い影、下辺にごく薄い明るい縁を入れる。
+private struct HCClayInsetModifier<S: Shape>: ViewModifier {
+    let shape: S
+
+    func body(content: Content) -> some View {
+        content.background(
+            shape.fill(
+                HCClay.troughFill
+                    .shadow(.inner(color: HCClay.troughShade.opacity(0.55), radius: 4, x: 0, y: 3))
+                    .shadow(.inner(color: HCClay.troughEdge.opacity(0.6), radius: 2, x: 0, y: -1.5))))
+    }
+}
+
+extension View {
+    /// クレイの面を背後に敷く。角丸は面の大きさに比例させる(HCClay.radius*)。
+    func clay(
+        radius: CGFloat = HCClay.radiusRow, tone: HCClay.Tone = .surface,
+        depth: HCClay.Depth = .regular
+    ) -> some View {
+        modifier(HCClayModifier(shape: HCClay.shape(radius), tone: tone, depth: depth))
+    }
+
+    /// 錠剤形のクレイの面。ボタン類に使う。
+    func clayCapsule(
+        tone: HCClay.Tone = .surface, depth: HCClay.Depth = .regular, sunk: Bool = false
+    ) -> some View {
+        modifier(HCClayModifier(shape: Capsule(style: .continuous), tone: tone, depth: depth, sunk: sunk))
+    }
+
+    /// へこみ(角丸の四角)。
+    func clayInset(radius: CGFloat = HCClay.radiusRow) -> some View {
+        modifier(HCClayInsetModifier(shape: HCClay.shape(radius)))
+    }
+
+    /// へこみ(錠剤形)。
+    func clayInsetCapsule() -> some View {
+        modifier(HCClayInsetModifier(shape: Capsule(style: .continuous)))
+    }
+}
+
+/// クレイのボタン。ホバー・押下・無効・指カーソル・reduceMotion の扱いは
+/// HCPrimaryButtonStyle と揃える。押すと外側の影が小さくなって沈む。
+private struct HCClayButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let tone: HCClay.Tone
+    let large: Bool
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovering = false
+
+    var body: some View {
+        let isPressed = configuration.isPressed
+        let hovering = isEnabled && isHovering
+        // reduceMotion 時は沈みを出さない。影の変化も一緒に止めて、常時浮いた状態で固定する。
+        let sunk = isPressed && !reduceMotion
+        return configuration.label
+            .font(large ? HCFont.headline : HCFont.style(.callout, weight: .semibold))
+            .foregroundStyle(
+                tone == .primary
+                    ? HCClay.primaryText
+                    : (configuration.role == .destructive ? HCClay.destructiveText : HCClay.text)
+            )
+            .padding(.horizontal, large ? 18 : 14)
+            .padding(.vertical, large ? 13 : 9)
+            .clayCapsule(tone: tone, depth: tone == .primary ? .high : .regular, sunk: sunk)
+            .overlay(
+                Capsule(style: .continuous)
+                    .fill(tone.highlight.opacity(hovering && !isPressed ? 0.28 : 0))
+                    .allowsHitTesting(false))
+            .opacity(isEnabled ? 1 : 0.5)
+            .scaleEffect(reduceMotion ? 1 : (isPressed ? 0.98 : 1))
+            .offset(y: reduceMotion ? 0 : (isPressed ? 1.5 : 0))
+            .animation(reduceMotion ? nil : (isPressed ? HCMotion.pressIn : HCMotion.release), value: isPressed)
+            .animation(reduceMotion ? nil : HCMotion.hover, value: hovering)
+            .pointingHandOnHover(disabled: !isEnabled)
+            .onHover { isHovering = $0 }
+    }
+}
+
+/// 主ボタンの色で塗ったクレイのボタン。
+struct HCClayPrimaryButtonStyle: ButtonStyle {
+    var large: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        HCClayButtonBody(configuration: configuration, tone: .primary, large: large)
+    }
+}
+
+/// 面の色のクレイのボタン。
+struct HCClaySecondaryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HCClayButtonBody(configuration: configuration, tone: .surface, large: false)
+    }
+}
+
+extension ButtonStyle where Self == HCClayPrimaryButtonStyle {
+    /// 幅いっぱいの大きい主ボタン用。
+    static var hcClayPrimaryLarge: HCClayPrimaryButtonStyle { HCClayPrimaryButtonStyle(large: true) }
+}
+
+extension ButtonStyle where Self == HCClaySecondaryButtonStyle {
+    static var hcClaySecondary: HCClaySecondaryButtonStyle { HCClaySecondaryButtonStyle() }
+}
+
+/// スイッチ。溝はへこみ、オンの間は主ボタンの色で満たす。つまみは浮いた面。
+struct HCClayToggleStyle: ToggleStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isOn = configuration.isOn
+        let width: CGFloat = 46
+        let height: CGFloat = 26
+        let knob: CGFloat = 20
+        return Button {
+            configuration.isOn.toggle()
+        } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule(style: .continuous)
+                    .fill(Color.clear)
+                    .frame(width: width, height: height)
+                    .clayInsetCapsule()
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .fill(
+                                HCClay.primary.opacity(isOn ? 1 : 0)
+                                    .shadow(.inner(
+                                        color: HCClay.troughShade.opacity(isOn ? 0.5 : 0),
+                                        radius: 3, x: 0, y: 2))))
+                Circle()
+                    .fill(Color.clear)
+                    .frame(width: knob, height: knob)
+                    .clayCapsule(tone: .surface, depth: .low)
+                    .padding(3)
+            }
+            .animation(reduceMotion ? nil : HCMotion.hover, value: isOn)
+            .opacity(isEnabled ? 1 : 0.5)
+        }
+        .buttonStyle(.plain)
+        .pointingHandOnHover(disabled: !isEnabled)
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+        }
+    }
+}
+
+extension ToggleStyle where Self == HCClayToggleStyle {
+    static var hcClay: HCClayToggleStyle { HCClayToggleStyle() }
+}
+
+/// 切り替え。溝はへこみ、選択中の部分は浮いた面。
+struct HCClaySegmentedControl<Value: Hashable>: View {
+    let options: [(value: Value, title: String)]
+    @Binding var selection: Value
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(options.indices, id: \.self) { index in
+                let option = options[index]
+                let isSelected = option.value == selection
+                Button {
+                    selection = option.value
+                } label: {
+                    Text(option.title)
+                        .font(HCFont.style(.callout, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? HCClay.text : HCClay.subText)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .contentShape(Capsule(style: .continuous))
+                        .background {
+                            if isSelected {
+                                Capsule(style: .continuous)
+                                    .fill(Color.clear)
+                                    .clayCapsule(tone: .surface, depth: .low)
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+                .pointingHandOnHover()
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .clayInsetCapsule()
+        .animation(reduceMotion ? nil : HCMotion.hover, value: selection)
+    }
+}
+
+/// 検索欄。へこんだ錠剤形。
+struct HCClaySearchField: View {
+    @Binding var text: String
+    let prompt: String
+
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(HCClay.subText)
+            TextField(prompt, text: $text)
+                .textFieldStyle(.plain)
+                .font(HCFont.callout)
+                .foregroundStyle(HCClay.text)
+                .focused($isFocused)
+                // Esc は入力があれば消し、空ならフォーカスを外す。
+                .onExitCommand {
+                    if text.isEmpty {
+                        isFocused = false
+                    } else {
+                        text = ""
+                    }
+                }
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(HCClay.subText)
+                }
+                .buttonStyle(.plain)
+                .pointingHandOnHover()
+                .accessibilityLabel("検索語を消す")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .clayInsetCapsule()
+        .contentShape(Capsule(style: .continuous))
+        .onTapGesture { isFocused = true }
+        // Cmd+F でこの欄へ。セッション詳細の本文検索も Cmd+F を使うが、あちらは
+        // ローカルのキー監視で先に受けて消費するため、詳細を開いている間はそちらが優先される。
+        .background {
+            Button("") { isFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+
+// MARK: - 見た目の切り替え(標準 / クレイ)
+
+/// 設定の見た目に応じて、クレイの色と標準の色のどちらかを返す。
+/// 標準側に `.secondary` のような階層スタイルがあるため、型を AnyShapeStyle にそろえる。
+@MainActor
+func hcSkin<S: ShapeStyle>(clay: Color, standard: S) -> AnyShapeStyle {
+    AppSettings.shared.isClay ? AnyShapeStyle(clay) : AnyShapeStyle(standard)
+}
+
+enum HCSkinButtonKind {
+    case primaryLarge, secondary
+}
+
+private struct HCSkinButtonModifier: ViewModifier {
+    let standard: HCSkinButtonKind
+    let clay: HCSkinButtonKind
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            switch clay {
+            case .primaryLarge: content.buttonStyle(.hcClayPrimaryLarge)
+            case .secondary: content.buttonStyle(.hcClaySecondary)
+            }
+        } else {
+            switch standard {
+            case .primaryLarge: content.buttonStyle(.hcPrimaryLarge)
+            case .secondary: content.buttonStyle(.hcSecondary)
+            }
+        }
+    }
+}
+
+private struct HCSkinToggleModifier: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content.toggleStyle(.hcClay)
+        } else {
+            content.toggleStyle(.switch).controlSize(.small)
+        }
+    }
+}
+
+private struct HCClayOnlyForeground: ViewModifier {
+    let color: Color
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content.foregroundStyle(color)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// ボタンスタイルを見た目の設定で切り替える。標準とクレイで種類が違う所もあるため、別々に渡す。
+    func skinButtonStyle(_ standard: HCSkinButtonKind, clay: HCSkinButtonKind) -> some View {
+        modifier(HCSkinButtonModifier(standard: standard, clay: clay))
+    }
+
+    /// スイッチのスタイル。標準は小さい標準スイッチ、クレイは溝と浮いたつまみ。
+    func skinToggleStyle() -> some View {
+        modifier(HCSkinToggleModifier())
+    }
+
+    /// クレイのときだけ文字色を指定する(標準は元の文字色のまま)。
+    func clayForeground(_ color: Color) -> some View {
+        modifier(HCClayOnlyForeground(color: color))
+    }
+}
+
+private struct HCClayBadgeModifier: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .clayCapsule(depth: .low)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// クレイのときだけ、小さい錠剤形の面に載せる(ヘッダーの経過時間・待機表示)。
+    func clayBadge() -> some View { modifier(HCClayBadgeModifier()) }
+}
+
+/// クレイのときだけ、標準のミスト系の文字色をクレイの文字色へ差し替える。
+/// 標準側は元の HCColor をそのまま返す。
+@MainActor
+enum HCSkinColor {
+    static var textPrimary: AnyShapeStyle { hcSkin(clay: HCClay.text, standard: HCColor.textPrimary) }
+    static var textBody: AnyShapeStyle { hcSkin(clay: HCClay.text, standard: HCColor.textBody) }
+    static var textDim: AnyShapeStyle { hcSkin(clay: HCClay.subText, standard: HCColor.textDim) }
+    static var accentText: AnyShapeStyle { hcSkin(clay: HCClay.primary, standard: HCColor.accentText) }
+    static var divider: AnyShapeStyle { hcSkin(clay: HCClay.hairline, standard: HCColor.divider) }
+    /// 選択中の枠線。
+    static var accentStroke: Color { AppSettings.shared.isClay ? HCClay.primary : HCColor.accentStroke }
+    /// 選ばれていない枠線・丸の縁。
+    static var strokeLine: Color { AppSettings.shared.isClay ? HCClay.hairline : HCColor.strokeLine }
+}
+
+private struct HCSkinSurfaceModifier: ViewModifier {
+    let standardRadius: CGFloat
+    let standardFill: Color
+    let clayRadius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content.clay(radius: clayRadius, depth: .low)
+        } else {
+            content.background(
+                HCRadius.shape(standardRadius)
+                    .fill(standardFill))
+        }
+    }
+}
+
+extension View {
+    /// 標準は面の色で塗った角丸、クレイは浮いた面。標準の見た目は呼び出し側が元々付けていた背景と同じ。
+    func skinSurface(
+        standardRadius: CGFloat, standardFill: Color = HCColor.surface,
+        clayRadius: CGFloat = HCClay.radiusRow
+    ) -> some View {
+        modifier(
+            HCSkinSurfaceModifier(
+                standardRadius: standardRadius, standardFill: standardFill, clayRadius: clayRadius))
+    }
+}
+
+/// クレイのカードにした GroupBox。見出しはカードの上に置く。
+struct HCClayGroupBoxStyle: GroupBoxStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            configuration.label
+                .font(HCFont.style(.callout, weight: .semibold))
+                .foregroundStyle(HCClay.text)
+                .padding(.horizontal, 6)
+            configuration.content
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .clay(radius: HCClay.radiusCard, depth: .low)
+        }
+    }
+}
+
+private struct HCSkinGroupBoxModifier: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content.groupBoxStyle(HCClayGroupBoxStyle())
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// クレイのときだけ GroupBox をカードにする。標準は GroupBox 既定のまま。
+    func skinGroupBox() -> some View { modifier(HCSkinGroupBoxModifier()) }
+}
+
+private struct HCClaySearchBarChrome: ViewModifier {
+    /// nil は `.padding(.horizontal)`(既定の余白)。標準は元の余白のまま、縦だけ 8 を足す。
+    let standardHorizontal: CGFloat?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .clayInsetCapsule()
+                .padding(.horizontal, 22)
+                .padding(.bottom, 10)
+        } else if let standardHorizontal {
+            content
+                .padding(.horizontal, standardHorizontal)
+                .padding(.vertical, 8)
+        } else {
+            content
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+        }
+    }
+}
+
+extension View {
+    /// ページ内検索バーの余白。クレイは、へこんだ錠剤形の欄にする。
+    func skinSearchBarChrome(standardHorizontal: CGFloat? = nil) -> some View {
+        modifier(HCClaySearchBarChrome(standardHorizontal: standardHorizontal))
+    }
+}
+
+/// ラベルを左に出す、クレイのスイッチ。HCClayToggleStyle はつまみだけを描くので、
+/// Form の行やツールバーのようにラベルごと Toggle に任せる所で使う。
+struct HCClayLabeledToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 10) {
+            configuration.label
+                .foregroundStyle(HCClay.text)
+            Spacer(minLength: 0)
+            Toggle(isOn: configuration.$isOn) { EmptyView() }
+                .labelsHidden()
+                .toggleStyle(.hcClay)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct HCClayLabeledToggleModifier: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content.toggleStyle(HCClayLabeledToggleStyle())
+        } else {
+            content
+        }
+    }
+}
+
+private struct HCClaySecondaryButtonsModifier: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content.buttonStyle(.hcClaySecondary)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// クレイのときだけ、配下の Toggle をラベル付きのクレイのスイッチにする。
+    /// 環境は内側が勝つので、標準側の toggleStyle より内側(配下に近い側)に付ける。
+    func clayLabeledToggleStyle() -> some View { modifier(HCClayLabeledToggleModifier()) }
+
+    /// クレイのときだけ、配下の既定ボタンをクレイのボタンにする。明示のスタイルを持つボタンはそのまま。
+    func claySecondaryButtons() -> some View { modifier(HCClaySecondaryButtonsModifier()) }
+}
+
+private struct HCSkinChipModifier: ViewModifier {
+    let standardRadius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            // 小さい面に大きな影を落とすと本文が濡れて見えるため、影を抑えた沈み表現にする。
+            content.clayCapsule(depth: .low, sunk: true)
+        } else {
+            content.background(
+                HCRadius.shape(standardRadius)
+                    .fill(HCColor.surface))
+        }
+    }
+}
+
+private struct HCSkinInputModifier: ViewModifier {
+    let standardFill: Color
+    let standardStroke: Color
+    let standardLineWidth: CGFloat
+    let focused: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content
+                .clayInset(radius: HCClay.radiusRow)
+                .overlay(
+                    HCClay.shape(HCClay.radiusRow)
+                        .stroke(HCClay.primary.opacity(focused ? 0.6 : 0), lineWidth: 1.2))
+        } else {
+            content
+                .background(
+                    HCRadius.shape(HCRadius.control)
+                        .fill(standardFill))
+                .overlay(
+                    HCRadius.shape(HCRadius.control)
+                        .stroke(standardStroke, lineWidth: standardLineWidth))
+        }
+    }
+}
+
+private struct HCClayPrimaryButtonOnlyModifier: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content.buttonStyle(HCClayPrimaryButtonStyle())
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// 時刻チップなど小さい面。標準は HCRadius の面の色で塗る。
+    func skinChip(standardRadius: CGFloat) -> some View {
+        modifier(HCSkinChipModifier(standardRadius: standardRadius))
+    }
+
+    /// 入力欄の面。標準は塗りと枠線、クレイはへこみ(フォーカス中だけ主ボタン色の縁を足す)。
+    func skinInput(
+        standardFill: Color, standardStroke: Color, standardLineWidth: CGFloat = 1,
+        focused: Bool = false
+    ) -> some View {
+        modifier(
+            HCSkinInputModifier(
+                standardFill: standardFill, standardStroke: standardStroke,
+                standardLineWidth: standardLineWidth, focused: focused))
+    }
+
+    /// クレイのときだけ、ボタンを主ボタン色のクレイにする。標準側の buttonStyle より内側に付ける。
+    func clayPrimaryButton() -> some View { modifier(HCClayPrimaryButtonOnlyModifier()) }
 }

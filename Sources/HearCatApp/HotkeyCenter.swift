@@ -19,7 +19,7 @@ enum HotkeyAction: String, CaseIterable, Codable, Identifiable {
         case .toggleRecording: "録音オン/オフ"
         case .toggleTranscribing: "文字起こしオン/オフ"
         case .toggleScreenRecording: "録画オン/オフ"
-        case .analyzeCodeImpact: "会話について AI に質問"
+        case .analyzeCodeImpact: "ライブの AI チャットを開く"
         case .openHistory: "履歴ウィンドウを開く"
         case .openSettings: "設定を開く"
         }

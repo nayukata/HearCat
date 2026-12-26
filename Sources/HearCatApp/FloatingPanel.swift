@@ -72,11 +72,7 @@ enum FloatingPanel {
 }
 
 extension NSScreen {
-    /// マウスカーソルのある画面(取得できなければメイン画面)。ホットキーで自分から呼ぶ
-    /// パネル(CodeImpactOverlayController)や、呼び出し元のウィンドウが分からないファイル
-    /// パネル(FilePanel)など、「呼んだ瞬間の注意が向いている画面」に出したい場面で使う
-    /// 共通ヘルパー(元は各所に同じ NSEvent.mouseLocation + NSScreen.screens.first の
-    /// スニペットが重複していた)。
+    /// メイン画面と作業中の画面が異なる場合も、マウスのある方へ表示する。
     @MainActor
     static var hcScreenWithMouse: NSScreen? {
         let mouseLocation = NSEvent.mouseLocation
@@ -84,11 +80,7 @@ extension NSScreen {
     }
 }
 
-/// 非アクティブパネル(NudgeOverlayController / CodeImpactOverlayController)の
-/// 開閉アニメーションの状態機械。フェード + 上下移動、世代ガード付き completionHandler、
-/// 定位置(restingOrigin)の管理をここへ1本化する(元は両コントローラにほぼ同文で複製されていた)。
-/// どこに置くか(位置決めポリシー)は呼び出し側の各コントローラが決めて target として渡す
-/// ため、ここには持たない。
+/// 閉じる途中で開き直した場合、古いアニメーションの完了通知でパネルを消さない。
 @MainActor
 @Observable
 final class FloatingPanelMotion {
@@ -137,10 +129,7 @@ final class FloatingPanelMotion {
         panel.setFrameOrigin(NSPoint(x: target.x, y: target.y - HCMotion.panelRise))
         panel.alphaValue = 0
         panel.orderFrontRegardless()
-        // orderFrontRegardless は前面に出すだけでキーウィンドウにしない。makeKey が
-        // 必要な呼び出し側(質問パネル等)は、開いた瞬間から入力欄に打てるよう明示的に
-        // キーにする(.nonactivatingPanel なので、キーにしても会議アプリからアプリごと
-        // フォーカスを奪うことはない)。
+        // orderFrontRegardless だけではキーウィンドウにならない。
         if makeKey { panel.makeKey() }
         revealTick += 1
         NSAnimationContext.runAnimationGroup { ctx in

@@ -13,6 +13,19 @@ struct SessionStartSelection: Equatable {
     var isEmpty: Bool { !record && !transcribe && !screen }
 }
 
+/// パネルと履歴ウィンドウの見た目。
+enum AppearanceStyle: String, CaseIterable {
+    case standard
+    case clay
+
+    var title: String {
+        switch self {
+        case .standard: return "標準"
+        case .clay: return "クレイ"
+        }
+    }
+}
+
 /// ユーザー設定。UserDefaults に永続化し、変更は即座に反映系の closure へ流す。
 /// (エンジンやホットキー登録への反映は AppModel が closure を差し込んで行う。
 ///  設定がエンジンを直接知ると層が逆転するため。)
@@ -43,6 +56,12 @@ final class AppSettings {
             hotkeysChanged?()
         }
     }
+
+    /// メニューバーのパネルと履歴ウィンドウの見た目。
+    var appearanceStyle: AppearanceStyle {
+        didSet { UserDefaults.standard.set(appearanceStyle.rawValue, forKey: Self.appearanceStyleKey) }
+    }
+    var isClay: Bool { appearanceStyle == .clay }
 
     /// セッション開始時、カレンダーの今の予定名をセッション名に自動で付けるか。
     var calendarNaming: Bool {
@@ -283,6 +302,7 @@ final class AppSettings {
     private static let systemGainKey = "systemGain"
     private static let hotkeysKey = "hotkeys"
     private static let calendarNamingKey = "calendarNaming"
+    private static let appearanceStyleKey = "appearanceStyle"
     private static let echoRemovalKey = "echoRemoval"
     private static let micSensitivityAutoKey = "micSensitivityAuto"
     private static let micSensitivityKey = "micSensitivity"
@@ -322,6 +342,8 @@ final class AppSettings {
         micGain = defaults.object(forKey: Self.micGainKey) as? Double ?? 1.0
         systemGain = defaults.object(forKey: Self.systemGainKey) as? Double ?? 1.0
         calendarNaming = defaults.object(forKey: Self.calendarNamingKey) as? Bool ?? true
+        appearanceStyle = defaults.string(forKey: Self.appearanceStyleKey)
+            .flatMap(AppearanceStyle.init(rawValue:)) ?? .standard
         // かつての用語集(平文/構造化)の残骸を掃除する。
         defaults.removeObject(forKey: "glossary")
         defaults.removeObject(forKey: "glossaryEntries")

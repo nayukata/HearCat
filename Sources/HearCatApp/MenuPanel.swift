@@ -16,17 +16,18 @@ struct MenuPanel: View {
     @State private var pendingDecisions: [PendingDecision] = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let clay = model.settings.isClay
+        return VStack(alignment: .leading, spacing: clay ? 10 : 0) {
             header
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
+                .padding(.horizontal, clay ? 4 : 14)
+                .padding(.top, clay ? 2 : 12)
+                .padding(.bottom, clay ? 0 : 10)
             if !model.healthIssues.isEmpty {
                 healthBannerSection
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
+                    .padding(.horizontal, clay ? 0 : 14)
+                    .padding(.bottom, clay ? 0 : 10)
             }
-            divider
+            if !clay { divider }
             Group {
                 if model.status.active {
                     activeSection
@@ -34,26 +35,27 @@ struct MenuPanel: View {
                     idleSection
                 }
             }
-            .padding(14)
+            .padding(clay ? 0 : 14)
             if let error = model.lastError {
-                divider
+                if !clay { divider }
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(HCFont.caption)
                     .foregroundStyle(.orange)
                     // MenuBarExtra(.window) は中身の理想サイズで窓の高さを決めるため、
                     // 理想 1 行の Text は折り返されず末尾が省略される。縦だけ実寸で確保する。
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, clay ? 4 : 14)
+                    .padding(.vertical, clay ? 0 : 8)
             }
-            divider
+            if !clay { divider }
             footer
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
+                .padding(.horizontal, clay ? 0 : 14)
+                .padding(.vertical, clay ? 0 : 8)
         }
-        .frame(width: 300)
-        .background(HCColor.panel)
-        .tint(HCColor.accent)
+        .padding(clay ? 14 : 0)
+        .frame(width: clay ? 320 : 300)
+        .background(clay ? HCClay.ground : HCColor.panel)
+        .tint(clay ? HCClay.primary : HCColor.accent)
         .background(WindowAccessor { window in
             model.adoptPanelWindow(window)
         })
@@ -68,6 +70,10 @@ struct MenuPanel: View {
         Rectangle().fill(HCColor.lift(0.1)).frame(height: 1)
     }
 
+    private var rowDivider: some View {
+        Rectangle().fill(HCClay.hairline).frame(height: 1)
+    }
+
     // MARK: - ヘッダー
 
     private var header: some View {
@@ -75,22 +81,26 @@ struct MenuPanel: View {
             // マークが塗り1枚になったので、稼働中と待機の差は明度で付ける。
             HCLogoShape()
                 .fill(
-                    model.status.active ? HCColor.textPrimary : HCColor.textDim,
+                    model.status.active
+                        ? hcSkin(clay: HCClay.text, standard: HCColor.textPrimary)
+                        : hcSkin(clay: HCClay.subText, standard: HCColor.textDim),
                     style: FillStyle(eoFill: true))
                 .frame(width: 17, height: 17)
             Text("HearCat")
                 .font(HCFont.brand)
-                .foregroundStyle(HCColor.textPrimary)
+                .foregroundStyle(hcSkin(clay: HCClay.text, standard: HCColor.textPrimary))
             Spacer()
             if model.status.active, let startedAt = model.status.startedAt {
                 // 経過時間。Text(_:style: .timer) が毎秒勝手に進んでくれる。
                 Text(startedAt, style: .timer)
                     .font(HCFont.monospacedDigit(.subheadline))
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
+                    .clayBadge()
             } else {
                 Text("待機中")
                     .font(HCFont.subheadline)
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
+                    .clayBadge()
             }
         }
     }
@@ -118,22 +128,39 @@ struct MenuPanel: View {
     // MARK: - 待機中
 
     private var idleSection: some View {
-        VStack(spacing: 10) {
-            if let recent = model.recentlyEndedSession {
-                recentSessionCard(recent)
+        let clay = model.settings.isClay
+        return VStack(spacing: 10) {
+            // 標準は直前のセッション・スイッチ・開始ボタンの順、クレイは開始ボタンを先頭に置く。
+            if clay {
+                startButton
+                savingDestinationRow.modifier(PanelCard(fillsWidth: true, standardSurface: false))
+                idleToggles(clay: true).modifier(PanelCard(fillsWidth: true, standardSurface: false))
+                    .skinToggleStyle()
+                if let recent = model.recentlyEndedSession {
+                    recentSessionCard(recent)
+                }
+            } else {
+                if let recent = model.recentlyEndedSession {
+                    recentSessionCard(recent)
+                }
+                idleToggles(clay: false)
+                    .skinToggleStyle()
+                startButton
+                savingDestinationRow
             }
-            // 開始前の操作は、次に始める組み合わせとして保存される(進行中の操作は保存されない)。
-            VStack(spacing: 12) {
-                toggleRow("録音", isOn: startBinding(\.lastStartRecord))
-                toggleRow("文字起こし", isOn: startBinding(\.lastStartTranscribe))
-                toggleRow("録画", isOn: startBinding(\.lastStartScreen))
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            startButton
-            savingDestinationRow
         }
         .disabled(model.busy)
+    }
+
+    /// 開始前の操作は、次に始める組み合わせとして保存される(進行中の操作は保存されない)。
+    private func idleToggles(clay: Bool) -> some View {
+        VStack(spacing: clay ? 10 : 12) {
+            toggleRow("録音", isOn: startBinding(\.lastStartRecord))
+            if clay { rowDivider }
+            toggleRow("文字起こし", isOn: startBinding(\.lastStartTranscribe))
+            if clay { rowDivider }
+            toggleRow("録画", isOn: startBinding(\.lastStartScreen))
+        }
     }
 
     /// 大きい開始ボタン。3つともオフのときは、始めても何も残らないので押せなくする。
@@ -144,7 +171,7 @@ struct MenuPanel: View {
             Label("開始する", systemImage: "record.circle")
                 .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.hcPrimaryLarge)
+        .skinButtonStyle(.primaryLarge, clay: .primaryLarge)
         .disabled(model.settings.lastStartSelection.isEmpty)
     }
 
@@ -167,11 +194,11 @@ struct MenuPanel: View {
                 Text(session.startDate.formatted(date: .omitted, time: .shortened))
             }
             .font(HCFont.caption)
-            .foregroundStyle(HCColor.textDim)
+            .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
 
             Text(session.name.isEmpty ? SessionRow.untitledPlaceholder : session.name)
                 .font(HCFont.style(.callout, weight: .semibold))
-                .foregroundStyle(HCColor.textPrimary)
+                .foregroundStyle(hcSkin(clay: HCClay.text, standard: HCColor.textPrimary))
                 .lineLimit(1)
 
             SessionGroupMenu(
@@ -186,7 +213,7 @@ struct MenuPanel: View {
                     Text("要約を作成中")
                 }
                 .font(HCFont.caption)
-                .foregroundStyle(HCColor.textDim)
+                .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
             }
 
             Button {
@@ -197,12 +224,9 @@ struct MenuPanel: View {
                     systemImage: hasSummary ? "list.bullet.rectangle" : "text.quote")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.hcSecondary)
+            .skinButtonStyle(.secondary, clay: .secondary)
         }
-        .padding(10)
-        .background(
-            HCRadius.shape(HCRadius.card)
-                .fill(HCColor.lift(0.06)))
+        .modifier(PanelCard(fillsWidth: true, standardSurface: true))
     }
 
     /// 開始するセッションを入れるグループの選択。表示は「次のセッションが入る先」で、
@@ -211,7 +235,7 @@ struct MenuPanel: View {
     private var savingDestinationRow: some View {
         HStack(spacing: 4) {
             Text("保存先: ")
-                .foregroundStyle(HCColor.textDim)
+                .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
 
             // グループ名だけ本文色にして押せることを示す。この環境は Tab キーが
             // ボタンに止まらない設定のため、選択肢一覧は自前で組まず NSMenu 裏付けの
@@ -235,7 +259,7 @@ struct MenuPanel: View {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9, weight: .medium))
                 }
-                .foregroundStyle(HCColor.textPrimary)
+                .foregroundStyle(hcSkin(clay: HCClay.text, standard: HCColor.textPrimary))
                 // 短いグループ名でも一定の幅を占め、後ろの資料フォルダ誘導の位置が
                 // 名前の長さで動かないようにする。
                 .frame(minWidth: 60, alignment: .leading)
@@ -245,14 +269,14 @@ struct MenuPanel: View {
             // 標準の矢印はラベル内の手動シェブロン(名前の後ろ)と二重になるため消す。
             // パネル全体の accent tint がラベルへ乗るのも、ここだけ本文色へ戻す。
             .menuIndicator(.hidden)
-            .tint(HCColor.textPrimary)
+            .tint(model.settings.isClay ? HCClay.text : HCColor.textPrimary)
             // 行が狭いときはこのグループ名側から先に縮む(隣の固定文言は保つ)。
             .layoutPriority(-1)
             .pointingHandOnHover()
 
             if let target = referenceFolderLinkTarget {
                 Text("・")
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
                 Button {
                     openReferenceFolderLink(target: target)
                 } label: {
@@ -264,7 +288,7 @@ struct MenuPanel: View {
                 }
                 .buttonStyle(.plain)
                 .pointingHandOnHover()
-                .foregroundStyle(HCColor.textDim)
+                .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
             }
         }
         .font(HCFont.caption)
@@ -335,31 +359,34 @@ struct MenuPanel: View {
     // MARK: - セッション中
 
     private var activeSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let clay = model.settings.isClay
+        return VStack(alignment: .leading, spacing: clay ? 10 : 12) {
             // 保存先グループはセッション中に変えられないため、確認のためだけに出す。
-            HStack(spacing: 6) {
-                Image(systemName: "folder")
-                Text(model.activeSessionFolder ?? "未分類")
-            }
-            .font(HCFont.caption)
-            .foregroundStyle(HCColor.textDim)
+            activeFolderLabel
+                .modifier(PanelCard(fillsWidth: true, standardSurface: false))
 
             if let folder = model.activeSessionFolder, !pendingDecisions.isEmpty {
                 UnresolvedDecisionsCard(
                     model: model, folder: folder, pendingDecisions: pendingDecisions)
             }
 
-            toggleRow("録音", isOn: recordingBinding)
-            toggleRow("文字起こし", isOn: transcribingBinding)
-            screenRow
+            VStack(spacing: clay ? 10 : 12) {
+                toggleRow("録音", isOn: recordingBinding)
+                if clay { rowDivider }
+                toggleRow("文字起こし", isOn: transcribingBinding)
+                if clay { rowDivider }
+                screenRow
+            }
+            .modifier(PanelCard(fillsWidth: true, standardSurface: false))
 
-            VStack(alignment: .leading, spacing: 6) {
-                meterRow(label: "自分", level: model.micLevel)
+            VStack(alignment: .leading, spacing: clay ? 8 : 6) {
+                meterRow(label: "自分", level: { model.micLevel })
                 if model.status.systemAudioError == nil {
-                    meterRow(label: "相手", level: model.systemLevel)
+                    meterRow(label: "相手", level: { model.systemLevel })
                 }
             }
-            .padding(.top, 2)
+            .padding(.top, clay ? 0 : 2)
+            .modifier(PanelCard(fillsWidth: true, standardSurface: false))
 
             if model.status.systemAudioError != nil {
                 Label("相手の音声: 取得できていません", systemImage: "speaker.slash")
@@ -369,13 +396,23 @@ struct MenuPanel: View {
             }
 
             Button {
-                model.openCodeImpactPanel()
+                model.showLiveSession(.main)
             } label: {
-                Label("会話について AI に質問", systemImage: "text.magnifyingglass")
+                Label("文字起こしを見る", systemImage: "text.quote")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.hcSecondary)
-            .disabled(!model.status.transcribing)
+            .skinButtonStyle(.primaryLarge, clay: .primaryLarge)
+
+            if hasCodeImpactAgent {
+                Button {
+                    model.showLiveSession(.chat)
+                } label: {
+                    Label("AI チャット", systemImage: "bubble.left.and.bubble.right")
+                        .frame(maxWidth: .infinity)
+                }
+                .skinButtonStyle(.secondary, clay: .secondary)
+                .disabled(!model.status.transcribing)
+            }
 
             Button(role: .destructive) {
                 Task { await model.stopSession() }
@@ -383,11 +420,10 @@ struct MenuPanel: View {
                 Label("セッションを停止", systemImage: "stop.circle")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.hcSecondary)
+            .skinButtonStyle(.secondary, clay: .secondary)
             .disabled(model.busy)
         }
-        .toggleStyle(.switch)
-        .controlSize(.small)
+        .skinToggleStyle()
         // body は状態変化のたびに再評価されるため、decisions.json の読み込みは
         // ここへ切り出し、.task(id:) で folder が変わった時だけ読んで @State に保つ
         // (body 内で毎回ディスクを読まない)。セッション中に決定記録が変わる頻度は
@@ -404,10 +440,20 @@ struct MenuPanel: View {
         }
     }
 
+    private var activeFolderLabel: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder")
+            Text(model.activeSessionFolder ?? "未分類")
+        }
+        .font(HCFont.caption)
+        .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
+    }
+
     /// ラベル左・スイッチ右端のトグル行。スイッチの縦の列を揃える。
     private func toggleRow(_ label: String, isOn: Binding<Bool>) -> some View {
         HStack {
             Text(label)
+                .clayForeground(HCClay.text)
             Spacer()
             Toggle(label, isOn: isOn)
                 .labelsHidden()
@@ -420,10 +466,11 @@ struct MenuPanel: View {
     private var screenRow: some View {
         HStack(spacing: 8) {
             Text("録画")
+                .clayForeground(HCClay.text)
             if model.screenPhase == .choosing {
                 Text("対象を選んでください")
                     .font(HCFont.caption)
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
             } else if model.screenSwitchOn, let label = model.screenTargetLabel {
                 screenTargetMenu(label: label)
             }
@@ -447,23 +494,25 @@ struct MenuPanel: View {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .medium))
             }
-            .foregroundStyle(HCColor.textPrimary)
+            .foregroundStyle(hcSkin(clay: HCClay.text, standard: HCColor.textPrimary))
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
-        .tint(HCColor.textPrimary)
+        .tint(model.settings.isClay ? HCClay.text : HCColor.textPrimary)
         .font(HCFont.caption)
         // 長いウィンドウ名でスイッチが押し出されないよう、名前の側を縮める。
         .frame(maxWidth: 160, alignment: .leading)
         .pointingHandOnHover()
     }
 
-    private func meterRow(label: String, level: Float) -> some View {
+    /// 水準はクロージャで渡し、LevelMeter の body の中で読む。ここで値を読むと
+    /// 水準が変わるたびにパネル全体の body が再評価される。
+    private func meterRow(label: String, level: @escaping () -> Float) -> some View {
         HStack(spacing: 8) {
             Text(label)
                 .font(HCFont.caption)
-                .foregroundStyle(HCColor.textDim)
+                .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
                 .frame(width: 28, alignment: .leading)
             LevelMeter(level: level)
         }
@@ -496,7 +545,7 @@ struct MenuPanel: View {
             }
             .menuStyle(.button)
         }
-        .buttonStyle(.hcSecondary)
+        .skinButtonStyle(.secondary, clay: .secondary)
     }
 
     private var recordingBinding: Binding<Bool> {
@@ -554,11 +603,11 @@ private struct UnresolvedDecisionsCard: View {
         VStack(spacing: 8) {
             HStack(spacing: 6) {
                 PawPrintShape()
-                    .fill(HCColor.accent)
+                    .fill(hcSkin(clay: HCClay.primary, standard: HCColor.accent))
                     .frame(width: 12, height: 12)
                 Text("まだ決まっていないこと")
                     .font(HCFont.style(.subheadline, weight: .bold))
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
                 Spacer()
             }
 
@@ -571,7 +620,7 @@ private struct UnresolvedDecisionsCard: View {
             if pendingDecisions.count > Self.maxVisibleRows {
                 Text("ほか \(pendingDecisions.count - Self.maxVisibleRows) 件")
                     .font(HCFont.caption)
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -580,36 +629,34 @@ private struct UnresolvedDecisionsCard: View {
             } label: {
                 Text("経緯を開く")
                     .font(HCFont.callout)
-                    .foregroundStyle(HCColor.accentText)
+                    .foregroundStyle(hcSkin(clay: HCClay.text, standard: HCColor.accentText))
+                    .underline(model.settings.isClay)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.plain)
             .pointingHandOnHover()
         }
-        .padding(10)
-        .background(
-            HCRadius.shape(HCRadius.card)
-                .fill(HCColor.lift(0.06)))
+        .modifier(PanelCard(fillsWidth: false, standardSurface: true))
     }
 
     private func topicRow(_ decision: PendingDecision) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(decision.topic.title)
                 .font(HCFont.callout)
-                .foregroundStyle(HCColor.textBody)
+                .foregroundStyle(hcSkin(clay: HCClay.text, standard: HCColor.textBody))
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 6) {
                 Text(decision.current.text)
                     .font(HCFont.caption)
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 6)
                 DecisionStatusChip(status: decision.current.status)
                 Text(HCDate.list.string(from: decision.current.recordedAt))
                     .font(HCFont.monospacedDigit(.caption1))
-                    .foregroundStyle(HCColor.textDim)
+                    .foregroundStyle(hcSkin(clay: HCClay.subText, standard: HCColor.textDim))
                     .frame(width: 40, alignment: .trailing)
             }
         }
@@ -618,24 +665,59 @@ private struct UnresolvedDecisionsCard: View {
 
 /// 入力レベル(RMS)を dB に直して出す横バー。
 struct LevelMeter: View {
-    let level: Float
+    let level: () -> Float
 
     var body: some View {
-        GeometryReader { geo in
+        let clay = AppSettings.shared.isClay
+        let level = level()
+        let normalized = Self.normalized(level)
+        return GeometryReader { geo in
             ZStack(alignment: .leading) {
-                Capsule().fill(HCColor.lift(0.12))
-                Capsule().fill(HCColor.accent)
+                // 高さ 8 では内側の影が潰れるため、クレイの溝は単色にする。
+                Capsule().fill(clay ? HCClay.troughFill : HCColor.lift(0.12))
+                Capsule().fill(clay ? HCClay.primary : HCColor.accent)
                     .frame(width: max(0, geo.size.width * normalized))
             }
         }
-        .frame(height: 5)
+        .frame(height: clay ? 8 : 5)
         .animation(.linear(duration: 0.1), value: level)
     }
 
     /// RMS を -60dB〜0dB のレンジで 0〜1 に写す(耳の感覚に近い対数スケール)。
-    private var normalized: CGFloat {
+    private static func normalized(_ level: Float) -> CGFloat {
         guard level > 0 else { return 0 }
         let db = 20 * log10(level)
         return CGFloat(min(1, max(0, (db + 60) / 60)))
+    }
+}
+
+/// パネル内のカードの面。クレイは浮いた面。標準は standardSurface のときだけ薄く持ち上げた面、
+/// そうでなければ何も足さない(標準では面にまとめない所がある)。
+private struct PanelCard: ViewModifier {
+    let fillsWidth: Bool
+    let standardSurface: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            if fillsWidth {
+                content
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .clay(radius: HCClay.radiusCard)
+            } else {
+                content
+                    .padding(12)
+                    .clay(radius: HCClay.radiusCard)
+            }
+        } else if standardSurface {
+            content
+                .padding(10)
+                .background(
+                    HCRadius.shape(HCRadius.card)
+                        .fill(HCColor.lift(0.06)))
+        } else {
+            content
+        }
     }
 }

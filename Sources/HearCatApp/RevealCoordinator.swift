@@ -39,13 +39,16 @@ final class RevealCoordinator<ID: Hashable> {
 
     init() {}
 
-    /// target へジャンプする。新しいジャンプが割り込んだ場合、収束が終わるまで
-    /// 前回のハイライトを残さない。
-    func reveal(_ target: ID, proxy: ScrollViewProxy) {
+    func cancel() {
         scrollTask?.cancel()
         fadeTask?.cancel()
         revealedID = nil
+    }
 
+    /// target へジャンプする。新しいジャンプが割り込んだ場合、収束が終わるまで
+    /// 前回のハイライトを残さない。
+    func reveal(_ target: ID, proxy: ScrollViewProxy) {
+        cancel()
         scrollTask = Task {
             // 未実体化行への scrollTo は推定高さで着地するため、同じ target へ間隔を空けて
             // 複数回投げ直して収束させる。途中はアニメーション無しにして視覚的に暴れないように

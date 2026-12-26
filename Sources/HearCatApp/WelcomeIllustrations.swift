@@ -241,7 +241,7 @@ struct WelcomeStartIllustration: View {
 
 // MARK: - ページ3: 会議中にできること
 
-/// 文字起こし3行(最後は認識中) + 「AI に質問」ボタン + Q/A。
+/// 文字起こし3行(最後は認識中) + 「AI チャット」ボタン + Q/A。
 struct WelcomeDuringIllustration: View {
     var body: some View {
         WelcomeCard {
@@ -259,11 +259,10 @@ struct WelcomeDuringIllustration: View {
         }
     }
 
-    /// 実物(MenuPanel.swift の「会話について AI に質問」ボタン)と同じ組み立て。
     private var askButton: some View {
         Button {
         } label: {
-            Label("会話について AI に質問", systemImage: "text.magnifyingglass")
+            Label("AI チャット", systemImage: "bubble.left.and.bubble.right")
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(.hcSecondary)

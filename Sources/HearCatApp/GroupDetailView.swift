@@ -10,7 +10,7 @@ private let groupDetailLogger = Logger(
     subsystem: SessionStore.bundleIdentifier, category: "decision-inspection")
 
 /// グループ画面。サイドバーでグループの行名をクリックすると開く(MainWindow.swift の
-/// groupSelectionTag を選択した時の detail)。「セッション」「決まったこと」の2タブを持つ。
+/// groupSelectionTag を選択した時の detail)。「セッション」「決まったこと」「AI チャット」のタブを持つ。
 struct GroupDetailView: View {
     let model: AppModel
     let folder: String
@@ -29,6 +29,12 @@ struct GroupDetailView: View {
     private enum Tab: String, CaseIterable {
         case sessions = "セッション"
         case decisions = "決まったこと"
+        case chat = "AI チャット"
+    }
+
+    /// AI チャットは、質問できる AI(エージェント CLI)があるときだけ出す。
+    private var visibleTabs: [Tab] {
+        Tab.allCases.filter { $0 != .chat || hasCodeImpactAgent }
     }
 
     // 既定は「セッション」。この画面がグループ内セッションの一覧を担うため、まず一覧を出す。
@@ -58,19 +64,24 @@ struct GroupDetailView: View {
         AgentCLIDetector.shared.availableCLIs
     }
 
+    private var clay: Bool { model.settings.isClay }
+
     var body: some View {
         VStack(spacing: 0) {
             header
-            Divider()
+            if !clay { Divider() }
             tabBar
-            Divider()
+            if !clay { Divider() }
             switch selectedTab {
             case .sessions:
                 sessionsTabContent
             case .decisions:
                 decisionsTabContent
+            case .chat:
+                CodeImpactChatTab(model: model, target: .group(folder))
             }
         }
+        .modifier(ClayContainer())
         .task(id: folder) { reloadDecisions() }
         .onChange(of: model.sessionsVersion) { reloadDecisions() }
         .onChange(of: model.decisionBackfillProgress) { reloadDecisions() }
@@ -106,32 +117,20 @@ struct GroupDetailView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Label(folder, systemImage: "folder")
-                    .font(HCFont.headline)
+                if clay {
+                    Text(folder)
+                        .font(HCFont.style(.title1, weight: .bold))
+                        .foregroundStyle(HCClay.text)
+                        .lineLimit(1)
+                } else {
+                    Label(folder, systemImage: "folder")
+                        .font(HCFont.headline)
+                }
                 Spacer()
-                codeImpactButton
             }
             summaryRow
         }
-        .padding()
-    }
-
-    /// このグループの会話について AI に質問するパネルを開くボタン。SessionDetailView の
-    /// 同名ボタンと同じ「エージェント CLI が1つも無ければ出さない」判定に揃える。
-    /// セッションが1件も無いグループは質問できる材料が無いため無効化する。
-    @ViewBuilder
-    private var codeImpactButton: some View {
-        if !availableAgentCLIs.isEmpty {
-            let hasMaterial = !groupSessions.isEmpty
-            Button {
-                model.openCodeImpactPanel(forGroup: folder)
-            } label: {
-                Label("質問", systemImage: "questionmark.bubble")
-            }
-            .buttonStyle(.hcSecondary)
-            .disabled(!hasMaterial)
-            .help(hasMaterial ? "このグループの会話について AI に質問します" : "セッションがありません")
-        }
+        .modifier(ClayHeaderPadding())
     }
 
     /// 概要行。「・」区切りをやめ、HStack の余白だけで項目を分ける。パスは他の項目より
@@ -156,6 +155,7 @@ struct GroupDetailView: View {
         }
         .font(HCFont.caption)
         .foregroundStyle(.secondary)
+        .clayForeground(HCClay.subText)
     }
 
     /// アーカイブを除いた議題の総数。ヘッダーの概要行に出す(フィルタチップの件数とは別に、
@@ -176,26 +176,12 @@ struct GroupDetailView: View {
 
     // MARK: - タブ切り替え
 
-    /// SwiftUI 標準の Picker(.segmented) ではなくボタン列にしているのは、
-    /// アプリの他所(要約・共有ボタン等)と同じ HCSecondaryButtonStyle / cinnamon の
-    /// トーンに揃えるため(標準セグメントは灰色でここだけ浮く)。
+    /// 標準はボタン列。クレイは、標準の Picker(.segmented) が灰色で面から浮くため、
+    /// 溝と浮いた面で組んだ切り替えにする。
     private var tabBar: some View {
-        HStack(spacing: 6) {
-            ForEach(Tab.allCases, id: \.self) { tab in
-                if selectedTab == tab {
-                    Button(tab.rawValue) { selectedTab = tab }
-                        .buttonStyle(.hcPrimary)
-                        .controlSize(.small)
-                } else {
-                    Button(tab.rawValue) { selectedTab = tab }
-                        .buttonStyle(.hcSecondary)
-                        .controlSize(.small)
-                }
-            }
-            Spacer()
-        }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
+        DetailTabBar(
+            options: visibleTabs.map { (value: $0, title: $0.rawValue) },
+            selection: $selectedTab, clay: clay)
     }
 
     // MARK: - セッションタブ
@@ -210,15 +196,16 @@ struct GroupDetailView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                // クレイは行の外側の影が隣の行や面の縁で切れないよう、余白を多めに取る。
+                LazyVStack(alignment: .leading, spacing: clay ? 16 : 0) {
                     ForEach(groupSessions) { session in
                         sessionRow(session)
-                        if session.id != groupSessions.last?.id {
+                        if !clay, session.id != groupSessions.last?.id {
                             Divider()
                         }
                     }
                 }
-                .padding()
+                .modifier(ClayListPadding())
             }
         }
     }
@@ -229,16 +216,11 @@ struct GroupDetailView: View {
         Button {
             onSelectSession(session.id)
         } label: {
-            SessionRow(session: session, sessionsVersion: model.sessionsVersion)
-                // 文字の右の余白まで行全体をクリックできるように、ラベル自体を
-                // 全幅へ広げてから当たり判定を付ける(.plain ではラベルの実寸が
-                // そのまま当たり判定になるため、外側に付けても広がらない)。
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+            sessionRowLabel(session)
         }
         .buttonStyle(.plain)
         .pointingHandOnHover()
-        .padding(.vertical, 4)
+        .padding(.vertical, clay ? 0 : 4)
         // 実績のある素の draggable(サイドバーのセッション行と同じ付け方。
         // プレビュー付きはドロップ判定が死んだ)。
         .draggable(session.id)
@@ -252,6 +234,34 @@ struct GroupDetailView: View {
                 onMove: moveSession,
                 onNewFolder: onRequestNewFolder,
                 onDelete: onRequestDelete)
+        }
+    }
+
+    @ViewBuilder
+    private func sessionRowLabel(_ session: SessionInfo) -> some View {
+        if clay {
+            HStack(spacing: 10) {
+                SessionRow(session: session, sessionsVersion: model.sessionsVersion)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(HCFont.style(.callout, weight: .semibold))
+                    .foregroundStyle(HCClay.subText)
+            }
+            // 文字の右の余白まで行全体をクリックできるように、ラベル自体を
+            // 全幅へ広げてから当たり判定を付ける(.plain ではラベルの実寸が
+            // そのまま当たり判定になるため、外側に付けても広がらない)。
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clay(radius: HCClay.radiusRow)
+            .contentShape(HCClay.shape(HCClay.radiusRow))
+        } else {
+            SessionRow(session: session, sessionsVersion: model.sessionsVersion)
+                // 文字の右の余白まで行全体をクリックできるように、ラベル自体を
+                // 全幅へ広げてから当たり判定を付ける(.plain ではラベルの実寸が
+                // そのまま当たり判定になるため、外側に付けても広がらない)。
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
         }
     }
 
@@ -751,5 +761,51 @@ private struct TopicRow: View {
         .foregroundStyle(.secondary)
         .pointingHandOnHover()
         .help("決まったことを手動で記録")
+    }
+}
+
+/// クレイのときだけ、グループ画面の中身を一段上の大きい面にまとめる。
+struct ClayContainer: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            // スクロールで面の角からはみ出さないよう切り抜く。
+            content
+                .clipShape(HCClay.shape(HCClay.radiusContainer))
+                .clay(radius: HCClay.radiusContainer, tone: .window, depth: .low)
+                .padding(16)
+                .background(HCClay.ground)
+        } else {
+            content
+        }
+    }
+}
+
+/// 標準は HEAD どおりの `.padding()`。クレイだけ明示の余白にする。
+struct ClayHeaderPadding: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content
+                .padding(.horizontal, 22)
+                .padding(.top, 20)
+                .padding(.bottom, 14)
+        } else {
+            content.padding()
+        }
+    }
+}
+
+struct ClayListPadding: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if AppSettings.shared.isClay {
+            content
+                .padding(.horizontal, 22)
+                .padding(.top, 6)
+                .padding(.bottom, 26)
+        } else {
+            content.padding()
+        }
     }
 }
